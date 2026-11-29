@@ -1,0 +1,48 @@
+databases:
+  - name: offertrust-db
+    databaseName: offertrust
+    user: offertrust
+    plan: free
+
+services:
+  - type: web
+    name: offertrust-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: flask --app "app:create_app()" db upgrade && flask --app "app:create_app()" seed-demo && gunicorn -w 2 -b 0.0.0.0:$PORT "app:create_app()"
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DATABASE_URL
+        fromDatabase:
+          name: offertrust-db
+          property: connectionString
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: JWT_ACCESS_TOKEN_MINUTES
+        value: "15"
+      - key: JWT_COOKIE_SAMESITE
+        value: None
+      - key: CORS_ORIGINS
+        value: https://offertrust-web.onrender.com
+      - key: FRONTEND_URL
+        value: https://offertrust-web.onrender.com
+
+  - type: web
+    name: offertrust-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://offertrust-api.onrender.com/api/v1

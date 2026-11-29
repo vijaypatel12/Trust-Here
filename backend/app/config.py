@@ -79,6 +79,16 @@ def _access_token_ttl() -> timedelta:
     return timedelta(minutes=_positive_int("JWT_ACCESS_TOKEN_MINUTES", 15))
 
 
+def _database_uri() -> str:
+    """Return a SQLAlchemy-compatible database URI (normalizing Render Postgres URLs)."""
+    uri = _require("DATABASE_URL")
+    if uri.startswith("postgres://"):
+        return "postgresql+psycopg://" + uri[len("postgres://") :]
+    if uri.startswith("postgresql://"):
+        return "postgresql+psycopg://" + uri[len("postgresql://") :]
+    return uri
+
+
 def configuration_for(app_env: str | None = None) -> dict[str, Any]:
     """Read configuration when the app is created, not at import time."""
     selected = (app_env or os.getenv("APP_ENV", "development")).strip().lower()
@@ -98,7 +108,7 @@ def configuration_for(app_env: str | None = None) -> dict[str, Any]:
         "SECRET_KEY": _require("JWT_SECRET_KEY"),
         "PROPAGATE_EXCEPTIONS": False,
         # Database settings.
-        "SQLALCHEMY_DATABASE_URI": _require("DATABASE_URL"),
+        "SQLALCHEMY_DATABASE_URI": _database_uri(),
         "SQLALCHEMY_TRACK_MODIFICATIONS": False,
         "SQLALCHEMY_ENGINE_OPTIONS": {"pool_pre_ping": True},
         # JWT authentication settings.
@@ -115,7 +125,7 @@ def configuration_for(app_env: str | None = None) -> dict[str, Any]:
         "JWT_REFRESH_COOKIE_PATH": "/api/v1/auth",
         "JWT_SESSION_COOKIE": False,
         "JWT_COOKIE_SECURE": selected == "production",
-        "JWT_COOKIE_SAMESITE": "Strict",
+        "JWT_COOKIE_SAMESITE": os.getenv("JWT_COOKIE_SAMESITE", "Strict"),
         # SameSite=Strict already blocks cross-site cookie sending. Enable
         # JWT_COOKIE_CSRF_PROTECT and ship the double-submit header if the
         # frontend ever runs on a different site than the API.

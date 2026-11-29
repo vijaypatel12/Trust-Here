@@ -8,5 +8,3 @@ __pycache__/
 instance/
 *.log
 .DS_Store
-
-.vercel
