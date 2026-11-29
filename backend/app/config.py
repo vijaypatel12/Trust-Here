@@ -1,6 +1,13 @@
+"""Application configuration loader for the Flask backend.
+
+Loads environment variables from ``backend/.env`` and builds validated runtime
+configuration dictionaries via :func:`configuration_for`.
+"""
+
 import os
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -8,9 +15,11 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BACKEND_DIR / ".env", override=False)
 
 REQUIRED_SETTINGS = ("DATABASE_URL", "JWT_SECRET_KEY")
+BYTES_PER_MIB = 1024 * 1024
 
 
 def _require(name: str) -> str:
+    """Return a non-empty environment variable value or raise ``RuntimeError``."""
     value = os.getenv(name, "").strip()
     if not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
@@ -18,6 +27,7 @@ def _require(name: str) -> str:
 
 
 def _cors_origins() -> list[str]:
+    """Parse and validate allowed CORS origins from ``CORS_ORIGINS``."""
     raw = os.getenv("CORS_ORIGINS", "http://localhost:5173")
     origins = [item.strip() for item in raw.split(",") if item.strip()]
     if not origins:
@@ -28,6 +38,7 @@ def _cors_origins() -> list[str]:
 
 
 def _frontend_url() -> str:
+    """Return the normalized frontend base URL without a trailing slash."""
     raw = os.getenv("FRONTEND_URL", "").strip()
     if raw:
         return raw.rstrip("/")
@@ -37,6 +48,7 @@ def _frontend_url() -> str:
 
 
 def _positive_int(name: str, default: int) -> int:
+    """Parse an environment variable as a positive integer (>= 1)."""
     raw = os.getenv(name, str(default)).strip()
     try:
         value = int(raw)
@@ -48,30 +60,26 @@ def _positive_int(name: str, default: int) -> int:
 
 
 def _storage_root() -> str:
+    """Resolve the absolute filesystem path for private document storage."""
     raw = os.getenv("DOCUMENT_STORAGE_ROOT", "").strip()
     root = Path(raw) if raw else BACKEND_DIR / "var" / "offer-documents"
     return str(root.expanduser().resolve())
 
 
 def _max_upload_bytes() -> int:
+    """Compute the maximum allowed upload size in bytes from ``MAX_UPLOAD_MB``."""
     megabytes = _positive_int("MAX_UPLOAD_MB", 10)
     if megabytes > 50:
         raise RuntimeError("MAX_UPLOAD_MB must not exceed 50.")
-    return megabytes * 1024 * 1024
+    return megabytes * BYTES_PER_MIB
 
 
 def _access_token_ttl() -> timedelta:
-    raw = os.getenv("JWT_ACCESS_TOKEN_MINUTES", "15").strip()
-    try:
-        minutes = int(raw)
-    except ValueError as exc:
-        raise RuntimeError("JWT_ACCESS_TOKEN_MINUTES must be an integer.") from exc
-    if minutes < 1:
-        raise RuntimeError("JWT_ACCESS_TOKEN_MINUTES must be at least 1.")
-    return timedelta(minutes=minutes)
+    """Return the JWT access token lifetime from ``JWT_ACCESS_TOKEN_MINUTES``."""
+    return timedelta(minutes=_positive_int("JWT_ACCESS_TOKEN_MINUTES", 15))
 
 
-def configuration_for(app_env: str | None = None) -> dict:
+def configuration_for(app_env: str | None = None) -> dict[str, Any]:
     """Read configuration when the app is created, not at import time."""
     selected = (app_env or os.getenv("APP_ENV", "development")).strip().lower()
     if selected not in {"development", "testing", "production"}:
@@ -83,13 +91,17 @@ def configuration_for(app_env: str | None = None) -> dict:
     debug = selected == "development" and os.getenv("FLASK_DEBUG", "0") == "1"
 
     return {
+        # Core Flask & environment settings.
         "APP_ENV": selected,
         "DEBUG": debug,
         "TESTING": selected == "testing",
         "SECRET_KEY": _require("JWT_SECRET_KEY"),
+        "PROPAGATE_EXCEPTIONS": False,
+        # Database settings.
         "SQLALCHEMY_DATABASE_URI": _require("DATABASE_URL"),
         "SQLALCHEMY_TRACK_MODIFICATIONS": False,
         "SQLALCHEMY_ENGINE_OPTIONS": {"pool_pre_ping": True},
+        # JWT authentication settings.
         "JWT_SECRET_KEY": _require("JWT_SECRET_KEY"),
         "JWT_ACCESS_TOKEN_EXPIRES": _access_token_ttl(),
         "JWT_REFRESH_TOKEN_EXPIRES": timedelta(
@@ -108,7 +120,7 @@ def configuration_for(app_env: str | None = None) -> dict:
         # JWT_COOKIE_CSRF_PROTECT and ship the double-submit header if the
         # frontend ever runs on a different site than the API.
         "JWT_COOKIE_CSRF_PROTECT": False,
-        "PROPAGATE_EXCEPTIONS": False,
+        # CORS settings.
         "CORS_ORIGINS": _cors_origins(),
         # QR-based offer verification. The QR payload is only
         # ``<FRONTEND_URL>/verify/<token>`` - offer data never travels in it.
@@ -133,7 +145,7 @@ def configuration_for(app_env: str | None = None) -> dict:
         "MAX_UPLOAD_BYTES": _max_upload_bytes(),
         # Flask rejects the whole request before we read the file when the
         # multipart body exceeds this; a 1 MB allowance covers form overhead.
-        "MAX_CONTENT_LENGTH": _max_upload_bytes() + 1024 * 1024,
+        "MAX_CONTENT_LENGTH": _max_upload_bytes() + BYTES_PER_MIB,
         "ALLOWED_UPLOAD_EXTENSIONS": (".pdf",),
         "ALLOWED_UPLOAD_MIME_TYPES": ("application/pdf",),
         # Document extraction & OCR pipeline settings.

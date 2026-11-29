@@ -1,10 +1,11 @@
-"""Input validation for the identity module.
+"""Input validation for the identity/auth module.
 
 Every failure raises :class:`APIError` with a stable ``code`` so the client can
 branch on it, and a ``details`` object naming the offending field.
 """
 
 import re
+from typing import Any
 
 from flask import request
 
@@ -18,12 +19,13 @@ _DOMAIN_RE = re.compile(
 )
 _PHONE_RE = re.compile(r"^\+?[0-9][0-9\s-]{5,31}$")
 
-PUBLIC_ROLES = ("candidate", "hr", "company_admin")
-PASSWORD_MIN_LENGTH = 12
-PASSWORD_MAX_LENGTH = 128
+PUBLIC_ROLES: tuple[str, ...] = ("candidate", "hr", "company_admin")
+PASSWORD_MIN_LENGTH: int = 12
+PASSWORD_MAX_LENGTH: int = 128
 
 
-def json_body() -> dict:
+def json_body() -> dict[str, Any]:
+    """Parse and return the current Flask request body as a JSON object."""
     if not request.is_json:
         raise APIError("bad_request", "Request body must be JSON.", 400)
     data = request.get_json(silent=True)
@@ -33,17 +35,19 @@ def json_body() -> dict:
 
 
 def _invalid(field: str, message: str) -> APIError:
+    """Build a 422 validation :class:`APIError` for a specific field."""
     return APIError("validation_error", message, 422, {field: message})
 
 
 def _required_str(
-    payload: dict,
+    payload: dict[str, Any],
     field: str,
     *,
     label: str,
     min_len: int = 1,
     max_len: int,
 ) -> str:
+    """Extract, strip, and validate a required string field within length bounds."""
     value = payload.get(field)
     if value is None:
         raise _invalid(field, f"{label} is required.")
@@ -57,7 +61,8 @@ def _required_str(
     return cleaned
 
 
-def normalize_email(value) -> str:
+def normalize_email(value: Any) -> str:
+    """Validate and normalize an email address to lowercase stripped form."""
     if not isinstance(value, str):
         raise _invalid("email", "A valid email address is required.")
     email = value.strip().lower()
@@ -66,7 +71,8 @@ def normalize_email(value) -> str:
     return email
 
 
-def validate_password(value) -> str:
+def validate_password(value: Any) -> str:
+    """Validate that a password is a string within the configured length bounds."""
     if not isinstance(value, str):
         raise _invalid("password", "Password is required.")
     if not PASSWORD_MIN_LENGTH <= len(value) <= PASSWORD_MAX_LENGTH:
@@ -78,7 +84,8 @@ def validate_password(value) -> str:
     return value
 
 
-def _validate_domain(value) -> str:
+def _validate_domain(value: Any) -> str:
+    """Validate and normalize a company email domain name."""
     if not isinstance(value, str):
         raise _invalid("company_domain", "A company email domain is required.")
     domain = value.strip().lower().lstrip("@")
@@ -89,7 +96,8 @@ def _validate_domain(value) -> str:
     return domain
 
 
-def validate_registration(payload: dict) -> dict:
+def validate_registration(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize an account registration payload."""
     email = normalize_email(payload.get("email"))
     password = validate_password(payload.get("password"))
 
@@ -111,7 +119,7 @@ def validate_registration(payload: dict) -> dict:
         payload, "display_name", label="Display name", max_len=200
     )
 
-    result = {
+    result: dict[str, Any] = {
         "email": email,
         "password": password,
         "role": role,
@@ -139,7 +147,8 @@ def validate_registration(payload: dict) -> dict:
     return result
 
 
-def validate_login(payload: dict) -> dict:
+def validate_login(payload: dict[str, Any]) -> dict[str, str]:
+    """Validate and normalize a login payload."""
     email = normalize_email(payload.get("email"))
     password = payload.get("password")
     if not isinstance(password, str) or not password:
@@ -147,7 +156,8 @@ def validate_login(payload: dict) -> dict:
     return {"email": email, "password": password}
 
 
-def validate_display_name(value) -> str:
+def validate_display_name(value: Any) -> str:
+    """Validate and strip a user's display name."""
     if not isinstance(value, str):
         raise _invalid("display_name", "Display name must be a string.")
     cleaned = value.strip()
@@ -158,7 +168,8 @@ def validate_display_name(value) -> str:
     return cleaned
 
 
-def validate_phone(value) -> str | None:
+def validate_phone(value: Any) -> str | None:
+    """Validate and strip an optional phone number, returning ``None`` when empty."""
     if value is None:
         return None
     if not isinstance(value, str):

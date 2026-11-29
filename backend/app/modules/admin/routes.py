@@ -1,10 +1,15 @@
-"""Administrator investigation dashboard and audit routes (``/api/v1/admin``)."""
+"""Administrator investigation dashboard and audit routes (``/api/v1/admin``).
+
+Provides admin-only endpoints on ``bp`` for reviewing the fraud report queue,
+inspecting full investigation details, recording investigation findings,
+issuing final fraud report decisions, and querying append-only audit logs.
+"""
 
 from __future__ import annotations
 
 import uuid
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from app.audit import record
 from app.errors import APIError
@@ -26,6 +31,7 @@ MAX_LIMIT = 100
 
 
 def _int_arg(name: str, default: int, *, maximum: int = MAX_LIMIT) -> int:
+    """Parse and clamp a non-negative integer query parameter."""
     raw = request.args.get(name)
     if raw is None or raw == "":
         return default
@@ -44,8 +50,21 @@ def _int_arg(name: str, default: int, *, maximum: int = MAX_LIMIT) -> int:
 
 @bp.get("/fraud-reports")
 @require_roles(ADMIN_ROLE)
-def admin_fraud_dashboard():
-    """Admin investigation dashboard: filtered queue plus status summary counts."""
+def admin_fraud_dashboard() -> Response:
+    """Admin investigation dashboard: filtered queue plus status summary counts.
+
+    Query Parameters:
+        status: Optional filter matching a value in ``FRAUD_STATUSES``.
+        category: Optional filter matching a value in ``FRAUD_CATEGORIES``.
+        target_type: Optional filter matching a value in ``FRAUD_TARGET_TYPES``.
+        limit: Optional page size (default ``DEFAULT_LIMIT``, max ``MAX_LIMIT``).
+        offset: Optional pagination offset (default ``0``, max ``1_000_000``).
+
+    Returns:
+        JSON response containing ``data`` with the filtered fraud report queue
+        and status summary counts. Raises ``APIError`` (422) on invalid filters
+        or pagination parameters.
+    """
     status_filter = request.args.get("status")
     if status_filter is not None and status_filter not in FRAUD_STATUSES:
         raise APIError(
@@ -88,8 +107,17 @@ def admin_fraud_dashboard():
 
 @bp.get("/fraud-reports/<uuid:report_id>")
 @require_roles(ADMIN_ROLE)
-def admin_get_fraud_report(report_id: uuid.UUID):
-    """Full investigation detail including findings, evidence, history, and blacklists."""
+def admin_get_fraud_report(report_id: uuid.UUID) -> Response:
+    """Full investigation detail including findings, evidence, history, and blacklists.
+
+    Args:
+        report_id: UUID of the fraud report to retrieve.
+
+    Returns:
+        JSON response containing ``data`` with the detailed admin serialization
+        of the fraud report, after recording a ``fraud_report.admin_read`` audit
+        entry.
+    """
     admin = current_user()
     report, _ = fraud_service.get_report_with_access(report_id, admin)
     record(
@@ -104,8 +132,20 @@ def admin_get_fraud_report(report_id: uuid.UUID):
 
 @bp.post("/fraud-reports/<uuid:report_id>/investigate")
 @require_roles(ADMIN_ROLE)
-def admin_investigate_report(report_id: uuid.UUID):
-    """Start or update an investigation and append private findings."""
+def admin_investigate_report(report_id: uuid.UUID) -> Response:
+    """Start or update an investigation and append private findings.
+
+    Args:
+        report_id: UUID of the fraud report under investigation.
+
+    Request Body:
+        JSON object validated by ``validate_investigate_payload`` containing
+        ``finding`` and ``summary``.
+
+    Returns:
+        JSON response containing ``data`` with the updated detailed admin
+        serialization of the fraud report.
+    """
     admin = current_user()
     payload = validate_investigate_payload(json_body())
     report = fraud_service.record_investigation_finding(
@@ -119,8 +159,20 @@ def admin_investigate_report(report_id: uuid.UUID):
 
 @bp.post("/fraud-reports/<uuid:report_id>/decision")
 @require_roles(ADMIN_ROLE)
-def admin_decide_report(report_id: uuid.UUID):
-    """Approve (``substantiated``) or reject (``dismissed`` / ``insufficient_evidence``)."""
+def admin_decide_report(report_id: uuid.UUID) -> Response:
+    """Approve (``substantiated``) or reject (``dismissed`` / ``insufficient_evidence``).
+
+    Args:
+        report_id: UUID of the fraud report being decided.
+
+    Request Body:
+        JSON object validated by ``validate_fraud_decision`` containing
+        ``decision``, ``finding``, and ``reason_code``.
+
+    Returns:
+        JSON response containing ``data`` with the decided fraud report's
+        detailed admin serialization.
+    """
     admin = current_user()
     payload = validate_fraud_decision(json_body())
     report = fraud_service.decide_fraud_report(
@@ -135,8 +187,21 @@ def admin_decide_report(report_id: uuid.UUID):
 
 @bp.get("/audit-logs")
 @require_roles(ADMIN_ROLE)
-def admin_audit_logs():
-    """Read append-only audit log entries with filtering."""
+def admin_audit_logs() -> Response:
+    """Read append-only audit log entries with filtering.
+
+    Query Parameters:
+        action: Optional exact-match filter on ``AuditLog.action``.
+        resource_type: Optional exact-match filter on ``AuditLog.resource_type``.
+        resource_id: Optional exact-match filter on ``AuditLog.resource_id``.
+        outcome: Optional filter accepting ``"allow"`` or ``"deny"``.
+        limit: Optional page size (default ``50``, max ``200``).
+        offset: Optional pagination offset (default ``0``, max ``1_000_000``).
+
+    Returns:
+        JSON response containing ``data`` with ``logs``, ``limit``, and
+        ``offset``, after recording an ``audit.read`` audit entry.
+    """
     admin = current_user()
     action_filter = request.args.get("action")
     resource_type = request.args.get("resource_type")

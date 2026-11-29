@@ -1,8 +1,14 @@
-"""Verification routes.
+"""Verification, extraction, and authorized handoff routes.
 
-* ``GET  /verification/offers/{id}``  - owner, issuer, or administrator.
-* ``GET  /verification/queue``        - administrator only.
-* ``POST /verification/offers/{id}/decision`` - administrator only.
+* ``GET  /verification/offers/{id}``              - owner, issuer, or administrator.
+* ``GET  /verification/queue``                    - administrator only.
+* ``POST /verification/offers/{id}/decision``     - administrator only.
+* ``POST /verification/offers/{id}/extract``      - candidate, HR, company admin, or administrator.
+* ``GET  /verification/offers/{id}/extractions``  - candidate, HR, company admin, or administrator.
+* ``POST /verification/offers/{id}/submit``       - candidate, HR, company admin, or administrator.
+* ``GET  /verification/submissions``              - HR, company admin, or administrator.
+* ``GET  /verification/submissions/{id}``         - candidate, HR, company admin, or administrator.
+* ``POST /verification/submissions/{id}/decision`` - candidate, HR, company admin, or administrator.
 
 The owner and issuer see the workflow status and reason codes but never another
 offer's ids or similarity scores; those are administrator-only so a candidate
@@ -12,7 +18,7 @@ audited.
 
 import uuid
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 from sqlalchemy import func
 
 from app.audit import record
@@ -119,14 +125,16 @@ def _int_arg(name: str, default: int, *, maximum: int) -> int:
 # --------------------------------------------------------------------------- #
 @bp.get("/offers/<uuid:offer_id>")
 @require_auth()
-def read_offer_verification(offer_id: uuid.UUID):
+def read_offer_verification(offer_id: uuid.UUID) -> Response:
+    """Return the current verification signal and status for a viewable offer."""
     offer, admin = _require_viewable(offer_id)
     return jsonify({"data": _serialize_signal(offer, _signal_for(offer), admin=admin)})
 
 
 @bp.get("/queue")
 @require_roles(ADMIN_ROLE)
-def review_queue():
+def review_queue() -> Response:
+    """Return the paginated administrator review queue of pending offers."""
     limit = _int_arg("limit", DEFAULT_PAGE_LIMIT, maximum=MAX_PAGE_LIMIT)
     offset = _int_arg("offset", 0, maximum=1_000_000)
 
@@ -202,7 +210,8 @@ def review_queue():
 
 @bp.post("/offers/<uuid:offer_id>/decision")
 @require_roles(ADMIN_ROLE)
-def decide_offer(offer_id: uuid.UUID):
+def decide_offer(offer_id: uuid.UUID) -> Response:
+    """Record an administrator verification decision on an offer and audit it."""
     user = current_user()
     payload = validate_decision(json_body())
 
@@ -247,7 +256,7 @@ def decide_offer(offer_id: uuid.UUID):
 # --------------------------------------------------------------------------- #
 @bp.post("/offers/<uuid:offer_id>/extract")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def extract_offer_fields(offer_id: uuid.UUID):
+def extract_offer_fields(offer_id: uuid.UUID) -> tuple[Response, int]:
     """Run PyMuPDF + EasyOCR extraction on an uploaded PDF offer.
 
     Extracted fields are saved strictly as unverified data and optionally
@@ -287,7 +296,7 @@ def extract_offer_fields(offer_id: uuid.UUID):
 
 @bp.get("/offers/<uuid:offer_id>/extractions")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def get_offer_extractions(offer_id: uuid.UUID):
+def get_offer_extractions(offer_id: uuid.UUID) -> Response:
     """List unverified extractions for an offer, enforcing pay privacy."""
     user = current_user()
     offer, rows = extraction_service.list_offer_extractions(offer_id, user)
@@ -309,7 +318,7 @@ def get_offer_extractions(offer_id: uuid.UUID):
 
 @bp.post("/offers/<uuid:offer_id>/submit")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def submit_extracted_offer(offer_id: uuid.UUID):
+def submit_extracted_offer(offer_id: uuid.UUID) -> tuple[Response, int]:
     """Send an existing unverified extraction packet for authorized verification."""
     user = current_user()
     offer = extraction_service.authorize_offer_access(offer_id, user)
@@ -330,7 +339,7 @@ def submit_extracted_offer(offer_id: uuid.UUID):
 
 @bp.get("/submissions")
 @require_roles(ADMIN_ROLE, "hr", "company_admin")
-def list_verification_submissions():
+def list_verification_submissions() -> Response:
     """List extracted submissions awaiting authorized verification."""
     user = current_user()
     status_filter = request.args.get("status")
@@ -358,7 +367,8 @@ def list_verification_submissions():
 
 @bp.get("/submissions/<uuid:submission_id>")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def get_verification_submission(submission_id: uuid.UUID):
+def get_verification_submission(submission_id: uuid.UUID) -> Response:
+    """Return an authorized verification submission by ID."""
     user = current_user()
     submission = extraction_service.get_authorized_submission(submission_id, actor=user)
     return jsonify({"data": extraction_service.serialize_submission(submission)})
@@ -366,7 +376,7 @@ def get_verification_submission(submission_id: uuid.UUID):
 
 @bp.post("/submissions/<uuid:submission_id>/decision")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def decide_verification_submission(submission_id: uuid.UUID):
+def decide_verification_submission(submission_id: uuid.UUID) -> Response:
     """Allow an administrator or approved claimed-company HR to record a decision."""
     user = current_user()
     params = validate_submission_decision_request(required_json_body())

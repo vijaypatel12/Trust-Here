@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Role definitions, labels, home routes, and navigation items
+ * for the PromptWars frontend application.
+ */
+
 import {
   LayoutDashboard,
   FileCheck2,
@@ -13,37 +18,57 @@ import {
   History,
 } from 'lucide-react';
 
-export const ROLES = {
+/**
+ * Supported user roles in the application.
+ * @readonly
+ * @enum {string}
+ */
+export const ROLES = Object.freeze({
   CANDIDATE: 'candidate',
   HR: 'hr',
   COMPANY: 'company',
   ADMIN: 'admin',
-};
+});
 
-export const ROLE_LABELS = {
+/**
+ * Human-readable display labels keyed by role identifier.
+ * @readonly
+ * @type {Readonly<Record<string, string>>}
+ */
+export const ROLE_LABELS = Object.freeze({
   candidate: 'Candidate',
   hr: 'HR Professional',
   company: 'Company',
   admin: 'Admin',
-};
+});
 
-export const ROLE_HOME_PATHS = {
+/**
+ * Default landing route paths keyed by role identifier.
+ * @readonly
+ * @type {Readonly<Record<string, string>>}
+ */
+export const ROLE_HOME_PATHS = Object.freeze({
   candidate: '/candidate/dashboard',
   hr: '/hr/dashboard',
   company: '/company/dashboard',
   admin: '/admin/dashboard',
-};
+});
 
-export function getRoleHomePath(role) {
-  return ROLE_HOME_PATHS[role] || '/candidate/dashboard';
+const DEFAULT_HOME_PATH = ROLE_HOME_PATHS.candidate;
+const DEFAULT_ROLE_LABEL = 'User';
+
+/**
+ * Freezes an array of navigation item objects and each item within it.
+ *
+ * @param {Array<{to: string, label: string, icon: import('react').ComponentType}>} items - Navigation items to freeze.
+ * @returns {ReadonlyArray<Readonly<{to: string, label: string, icon: import('react').ComponentType}>>} Frozen navigation items list.
+ */
+function freezeNavItems(items) {
+  return Object.freeze(items.map((item) => Object.freeze(item)));
 }
 
-export function getRoleLabel(role) {
-  return ROLE_LABELS[role] || 'User';
-}
-
-const ROLE_NAV_ITEMS = {
-  candidate: [
+const ROLE_NAV_ITEMS = Object.freeze({
+  candidate: freezeNavItems([
     { to: '/candidate/dashboard', label: 'Overview', icon: LayoutDashboard },
     { to: '/candidate/offers', label: 'My Offers', icon: FileCheck2 },
     { to: '/candidate/upload', label: 'Upload Offer', icon: Upload },
@@ -51,8 +76,8 @@ const ROLE_NAV_ITEMS = {
     { to: '/candidate/consent', label: 'Compensation Consent', icon: LockKeyhole },
     { to: '/candidate/report-fraud', label: 'Report Fraud', icon: AlertTriangle },
     { to: '/candidate/settings', label: 'Settings', icon: Settings },
-  ],
-  hr: [
+  ]),
+  hr: freezeNavItems([
     { to: '/hr/dashboard', label: 'Overview', icon: LayoutDashboard },
     { to: '/hr/candidates', label: 'Search Candidates', icon: Users },
     { to: '/hr/verification', label: 'Offer Verification', icon: ShieldCheck },
@@ -60,8 +85,8 @@ const ROLE_NAV_ITEMS = {
     { to: '/hr/history', label: 'Verification History', icon: History },
     { to: '/hr/fraud-reports', label: 'Fraud Reports', icon: AlertTriangle },
     { to: '/hr/settings', label: 'Settings', icon: Settings },
-  ],
-  company: [
+  ]),
+  company: freezeNavItems([
     { to: '/company/dashboard', label: 'Overview', icon: LayoutDashboard },
     { to: '/company/profile', label: 'Company Profile', icon: Building2 },
     { to: '/company/issue-offer', label: 'Issue Offer', icon: Upload },
@@ -69,8 +94,8 @@ const ROLE_NAV_ITEMS = {
     { to: '/company/verify', label: 'Verify Offers', icon: ShieldCheck },
     { to: '/company/history', label: 'Verification History', icon: History },
     { to: '/company/settings', label: 'Settings', icon: Settings },
-  ],
-  admin: [
+  ]),
+  admin: freezeNavItems([
     { to: '/admin/dashboard', label: 'Overview', icon: LayoutDashboard },
     { to: '/admin/candidates', label: 'Manage Candidates', icon: Users },
     { to: '/admin/hr', label: 'Manage HR', icon: UserCheck },
@@ -80,9 +105,36 @@ const ROLE_NAV_ITEMS = {
     { to: '/admin/blacklist', label: 'Blacklist Management', icon: Ban },
     { to: '/admin/audit-logs', label: 'Audit Logs', icon: History },
     { to: '/admin/settings', label: 'Settings', icon: Settings },
-  ],
-};
+  ]),
+});
 
+/**
+ * Returns the home dashboard path for the given role.
+ *
+ * @param {string} role - The user role identifier.
+ * @returns {string} The home route path for the role, or the default home path if unknown.
+ */
+export function getRoleHomePath(role) {
+  return ROLE_HOME_PATHS[role] || DEFAULT_HOME_PATH;
+}
+
+/**
+ * Returns the human-readable display label for the given role.
+ *
+ * @param {string} role - The user role identifier.
+ * @returns {string} The formatted role label, or the default label if unknown.
+ */
+export function getRoleLabel(role) {
+  return ROLE_LABELS[role] || DEFAULT_ROLE_LABEL;
+}
+
+/**
+ * Returns a shallow copy of the navigation items configured for the given role.
+ *
+ * @param {string} role - The user role identifier.
+ * @returns {Array<{to: string, label: string, icon: import('react').ComponentType}>} Shallow copies of the role's navigation items.
+ */
 export function getRoleNavItems(role) {
-  return ROLE_NAV_ITEMS[role] || ROLE_NAV_ITEMS.candidate;
+  const items = ROLE_NAV_ITEMS[role] || ROLE_NAV_ITEMS.candidate;
+  return items.map((item) => ({ ...item }));
 }

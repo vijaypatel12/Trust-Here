@@ -21,6 +21,7 @@ from typing import Any, BinaryIO
 
 from flask import current_app
 from sqlalchemy import func
+from werkzeug.datastructures import FileStorage
 
 from app.audit import record
 from app.errors import APIError
@@ -38,6 +39,17 @@ from app.storage import get_document_store
 
 _CHUNK_SIZE = 256 * 1024
 _SPOOL_MAX_BYTES = 1024 * 1024
+_MAGIC_HEADER_READ_BYTES = 16
+_HASH_PREFIX_LENGTH = 12
+_MIN_BLACKLIST_EVIDENCE_COUNT = 1
+_DEFAULT_DASHBOARD_LIMIT = 20
+_DEFAULT_DASHBOARD_OFFSET = 0
+
+_HTTP_NOT_FOUND = 404
+_HTTP_CONFLICT = 409
+_HTTP_PAYLOAD_TOO_LARGE = 413
+_HTTP_UNSUPPORTED_MEDIA_TYPE = 415
+_HTTP_UNPROCESSABLE_ENTITY = 422
 
 _MAGIC_HEADERS: dict[str, tuple[bytes, ...]] = {
     ".pdf": (b"%PDF-",),
@@ -56,10 +68,12 @@ _ALLOWED_REPORT_TRANSITIONS: dict[str, frozenset[str]] = {
 
 
 def _utc_now() -> datetime:
+    """Return the current timezone-aware UTC timestamp."""
     return datetime.now(timezone.utc)
 
 
 def _iso(val: datetime | None) -> str | None:
+    """Format an optional datetime as an ISO-8601 string."""
     return val.isoformat() if val is not None else None
 
 
@@ -76,6 +90,7 @@ def append_investigation_event(
     is_sensitive: bool = False,
     metadata: dict[str, Any] | None = None,
 ) -> FraudInvestigationEvent:
+    """Append an immutable investigation history event to the session."""
     event = FraudInvestigationEvent(
         fraud_report_id=report.id,
         actor_user_id=actor_user_id,
@@ -93,6 +108,7 @@ def append_investigation_event(
 
 
 def _notify_active_admins(event_type: str, title: str, body: str) -> None:
+    """Queue an in-app notification for every active administrator."""
     admin_ids = (
         db.session.execute(
             db.select(User.id).where(
@@ -124,7 +140,7 @@ def _verify_report_target_access(
     if target_type == "offer":
         offer = db.session.get(Offer, uuid.UUID(target_id))
         if offer is None:
-            raise APIError("not_found", "Target offer not found.", 404)
+            raise APIError("not_found", "Target offer not found.", _HTTP_NOT_FOUND)
         if reporter.role == ADMIN_ROLE:
             return
         if offer.candidate_user_id == reporter.id:
@@ -136,18 +152,18 @@ def _verify_report_target_access(
             and offer.company_id == hr_profile.company_id
         ):
             return
-        raise APIError("not_found", "Target offer not found.", 404)
+        raise APIError("not_found", "Target offer not found.", _HTTP_NOT_FOUND)
 
     if target_type == "company":
         company = db.session.get(Company, uuid.UUID(target_id))
         if company is None:
-            raise APIError("not_found", "Target company not found.", 404)
+            raise APIError("not_found", "Target company not found.", _HTTP_NOT_FOUND)
         return
 
     if target_type == "user":
         target_user = db.session.get(User, uuid.UUID(target_id))
         if target_user is None:
-            raise APIError("not_found", "Target user not found.", 404)
+            raise APIError("not_found", "Target user not found.", _HTTP_NOT_FOUND)
         return
 
     # document_hash does not require prior offer ownership to prevent blind probing;
@@ -209,7 +225,8 @@ def create_fraud_report(
     return report
 
 
-def _buffer_evidence_file(file_storage, ext: str) -> tuple[str, int, BinaryIO]:
+def _buffer_evidence_file(file_storage: FileStorage, ext: str) -> tuple[str, int, BinaryIO]:
+    """Stream, size-check, magic-byte-verify, and SHA-256 hash an uploaded file."""
     max_bytes = int(current_app.config["MAX_UPLOAD_BYTES"])
     digest = hashlib.sha256()
     size = 0
@@ -232,11 +249,11 @@ def _buffer_evidence_file(file_storage, ext: str) -> tuple[str, int, BinaryIO]:
                 raise APIError(
                     "payload_too_large",
                     f"Evidence file must not exceed {max_bytes} bytes.",
-                    413,
+                    _HTTP_PAYLOAD_TOO_LARGE,
                     {"file": "file exceeds the maximum allowed size"},
                 )
-            if len(head) < 16:
-                head += chunk[: 16 - len(head)]
+            if len(head) < _MAGIC_HEADER_READ_BYTES:
+                head += chunk[: _MAGIC_HEADER_READ_BYTES - len(head)]
             digest.update(chunk)
             buffer.write(chunk)
 
@@ -244,7 +261,7 @@ def _buffer_evidence_file(file_storage, ext: str) -> tuple[str, int, BinaryIO]:
             raise APIError(
                 "validation_error",
                 "The uploaded evidence file is empty.",
-                422,
+                _HTTP_UNPROCESSABLE_ENTITY,
                 {"file": "file is empty"},
             )
 
@@ -252,7 +269,7 @@ def _buffer_evidence_file(file_storage, ext: str) -> tuple[str, int, BinaryIO]:
             raise APIError(
                 "unsupported_file_type",
                 "Evidence file contents do not match the declared file type.",
-                415,
+                _HTTP_UNSUPPORTED_MEDIA_TYPE,
                 {"file": "magic byte mismatch"},
             )
 
@@ -267,7 +284,7 @@ def add_report_evidence(
     *,
     report_id: uuid.UUID,
     actor: User,
-    file_storage,
+    file_storage: FileStorage,
     filename: str,
     ext: str,
     content_type: str,
@@ -276,7 +293,7 @@ def add_report_evidence(
     """Attach supporting evidence privately to a fraud report."""
     report = db.session.get(FraudReport, report_id)
     if report is None:
-        raise APIError("not_found", "Fraud report not found.", 404)
+        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
 
     if actor.role != ADMIN_ROLE and report.reporter_id != actor.id:
         record(
@@ -287,13 +304,13 @@ def add_report_evidence(
             resource_id=report.id,
             metadata={"reason": "not_reporter_or_admin"},
         )
-        raise APIError("not_found", "Fraud report not found.", 404)
+        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
 
     if report.status in {"substantiated", "dismissed"} and actor.role != ADMIN_ROLE:
         raise APIError(
             "invalid_state",
             "Cannot attach new evidence to a closed fraud report.",
-            409,
+            _HTTP_CONFLICT,
         )
 
     sha256_hex, size, buffer = _buffer_evidence_file(file_storage, ext)
@@ -351,7 +368,7 @@ def open_evidence_stream(
     """Open private evidence file stream after strict RBAC and audit logging."""
     report = db.session.get(FraudReport, report_id)
     if report is None:
-        raise APIError("not_found", "Evidence not found.", 404)
+        raise APIError("not_found", "Evidence not found.", _HTTP_NOT_FOUND)
 
     if actor.role != ADMIN_ROLE and report.reporter_id != actor.id:
         record(
@@ -362,7 +379,7 @@ def open_evidence_stream(
             resource_id=evidence_id,
             metadata={"reason": "unauthorized_access"},
         )
-        raise APIError("not_found", "Evidence not found.", 404)
+        raise APIError("not_found", "Evidence not found.", _HTTP_NOT_FOUND)
 
     evidence = db.session.execute(
         db.select(Evidence).where(
@@ -371,7 +388,7 @@ def open_evidence_stream(
         )
     ).scalar_one_or_none()
     if evidence is None:
-        raise APIError("not_found", "Evidence not found.", 404)
+        raise APIError("not_found", "Evidence not found.", _HTTP_NOT_FOUND)
 
     store = get_document_store()
     stream = store.open(evidence.storage_key)
@@ -398,6 +415,7 @@ def coarse_reporter_status(internal_status: str) -> tuple[str, str | None]:
 
 
 def serialize_evidence(item: Evidence) -> dict[str, Any]:
+    """Serialize an ``Evidence`` record for API responses."""
     return {
         "id": str(item.id),
         "original_filename": item.original_filename,
@@ -411,6 +429,7 @@ def serialize_evidence(item: Evidence) -> dict[str, Any]:
 
 
 def _uuid_or_none(value: str) -> uuid.UUID | None:
+    """Parse a UUID string, returning ``None`` if invalid."""
     try:
         return uuid.UUID(value)
     except (ValueError, AttributeError, TypeError):
@@ -430,7 +449,7 @@ def _target_label(report: FraudReport) -> str:
     if report.target_type == "user":
         target = db.session.get(User, _uuid_or_none(report.target_id))
         return target.email if target else "Reported user"
-    return f"SHA-256 {report.target_id[:12]}..."
+    return f"SHA-256 {report.target_id[:_HASH_PREFIX_LENGTH]}..."
 
 
 def serialize_report_for_reporter(report: FraudReport, *, detail: bool = False) -> dict[str, Any]:
@@ -469,7 +488,9 @@ def serialize_report_for_reporter(report: FraudReport, *, detail: bool = False) 
 def serialize_report_for_admin(report: FraudReport, *, detail: bool = False) -> dict[str, Any]:
     """Administrator investigation workspace serializer."""
     evidence_count = len(report.evidence_items)
-    blacklist_eligible = report.status == "substantiated" and evidence_count >= 1
+    blacklist_eligible = (
+        report.status == "substantiated" and evidence_count >= _MIN_BLACKLIST_EVIDENCE_COUNT
+    )
     data: dict[str, Any] = {
         "id": str(report.id),
         "reporter_id": str(report.reporter_id),
@@ -523,6 +544,7 @@ def serialize_report_for_admin(report: FraudReport, *, detail: bool = False) -> 
 
 
 def list_reports_for_reporter(reporter: User) -> list[FraudReport]:
+    """Return all fraud reports submitted by ``reporter``, newest first."""
     return list(
         db.session.execute(
             db.select(FraudReport)
@@ -535,9 +557,10 @@ def list_reports_for_reporter(reporter: User) -> list[FraudReport]:
 
 
 def get_report_with_access(report_id: uuid.UUID, actor: User) -> tuple[FraudReport, bool]:
+    """Fetch a fraud report if ``actor`` is an admin or its reporter, else raise 404."""
     report = db.session.get(FraudReport, report_id)
     if report is None:
-        raise APIError("not_found", "Fraud report not found.", 404)
+        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
     if actor.role == ADMIN_ROLE:
         return report, True
     if report.reporter_id == actor.id:
@@ -550,7 +573,7 @@ def get_report_with_access(report_id: uuid.UUID, actor: User) -> tuple[FraudRepo
         resource_id=report.id,
         metadata={"reason": "cross_tenant_probe"},
     )
-    raise APIError("not_found", "Fraud report not found.", 404)
+    raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
 
 
 def list_admin_dashboard(
@@ -558,8 +581,8 @@ def list_admin_dashboard(
     status_filter: str | None = None,
     category_filter: str | None = None,
     target_type_filter: str | None = None,
-    limit: int = 20,
-    offset: int = 0,
+    limit: int = _DEFAULT_DASHBOARD_LIMIT,
+    offset: int = _DEFAULT_DASHBOARD_OFFSET,
 ) -> dict[str, Any]:
     """Return summary counts and filtered fraud reports for the admin dashboard."""
     status_rows = db.session.execute(
@@ -609,13 +632,13 @@ def record_investigation_finding(
     """Move a report into ``under_review`` (if open) and record private findings."""
     report = db.session.get(FraudReport, report_id)
     if report is None:
-        raise APIError("not_found", "Fraud report not found.", 404)
+        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
 
     if report.status in {"substantiated", "dismissed"}:
         raise APIError(
             "invalid_state",
             "Cannot add investigation findings to a finalized fraud report.",
-            409,
+            _HTTP_CONFLICT,
         )
 
     previous_status = report.status
@@ -666,7 +689,7 @@ def decide_fraud_report(
     """
     report = db.session.get(FraudReport, report_id)
     if report is None:
-        raise APIError("not_found", "Fraud report not found.", 404)
+        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
 
     allowed_targets = _ALLOWED_REPORT_TRANSITIONS.get(report.status, frozenset())
     if decision not in allowed_targets:
@@ -681,7 +704,7 @@ def decide_fraud_report(
         raise APIError(
             "invalid_state",
             f"Cannot transition fraud report from '{report.status}' to '{decision}'.",
-            409,
+            _HTTP_CONFLICT,
         )
 
     previous_status = report.status

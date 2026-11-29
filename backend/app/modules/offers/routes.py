@@ -1,10 +1,12 @@
 """Offer management routes.
 
 A candidate may upload an offer letter (PDF), list only their own offers, read
-the status of their own offers, download the original their own offer, and mark
-their own offer Accepted/Declined/Withdrawn.
+the status of their own offers, download the original file of their own offer,
+and mark their own offer Accepted/Declined/Withdrawn. Company representatives
+(``hr``, ``company_admin``) may confirm or deny candidate-uploaded offers that
+name their company.
 
-Authorization is enforced on the server: every handler is gated by
+Authorization is enforced on the server: candidate routes are gated by
 ``require_roles("candidate")`` and every read is scoped to the caller's own
 offers, so an offer that belongs to someone else is reported as ``404`` rather
 than confirmed to exist. Company, salary and identifier fields are never read
@@ -12,8 +14,10 @@ from the client.
 """
 
 import uuid
+from datetime import date, datetime
+from typing import Any
 
-from flask import Blueprint, jsonify, request, send_file
+from flask import Blueprint, Response, jsonify, request, send_file
 from sqlalchemy import func
 
 from app.audit import record
@@ -46,13 +50,15 @@ MAX_PAGE_LIMIT = 100
 # --------------------------------------------------------------------------- #
 # Serialization
 # --------------------------------------------------------------------------- #
-def _iso(value):
+def _iso(value: date | datetime | None) -> str | None:
+    """Return an ISO-8601 string for a date/datetime, or ``None``."""
     return value.isoformat() if value is not None else None
 
 
-def _serialize(offer: Offer, *, detail: bool = False) -> dict:
+def _serialize(offer: Offer, *, detail: bool = False) -> dict[str, Any]:
+    """Serialize an :class:`Offer` into a JSON-compatible dictionary."""
     latest = offer.verifications[-1] if offer.verifications else None
-    data = {
+    data: dict[str, Any] = {
         "id": str(offer.id),
         "role_title": offer.role_title,
         "issued_on": _iso(offer.issued_on),
@@ -84,6 +90,7 @@ def _serialize(offer: Offer, *, detail: bool = False) -> dict:
 # Ownership
 # --------------------------------------------------------------------------- #
 def _find_owned_offer(offer_id: uuid.UUID) -> Offer | None:
+    """Return the offer if it belongs to the current user, else ``None``."""
     user = current_user()
     return db.session.execute(
         db.select(Offer).where(
@@ -94,6 +101,7 @@ def _find_owned_offer(offer_id: uuid.UUID) -> Offer | None:
 
 
 def _require_owned_offer(offer_id: uuid.UUID) -> Offer:
+    """Return the caller's owned offer or raise a ``404`` APIError."""
     offer = _find_owned_offer(offer_id)
     if offer is None:
         # Never reveal whether an offer exists for another user.
@@ -105,6 +113,7 @@ def _require_owned_offer(offer_id: uuid.UUID) -> Offer:
 # Pagination
 # --------------------------------------------------------------------------- #
 def _int_arg(name: str, default: int) -> int:
+    """Parse a non-negative integer query parameter or return ``default``."""
     raw = request.args.get(name)
     if raw is None or raw == "":
         return default
@@ -126,7 +135,7 @@ def _int_arg(name: str, default: int) -> int:
 # --------------------------------------------------------------------------- #
 @bp.post("")
 @require_roles("candidate")
-def upload_offer():
+def upload_offer() -> tuple[Response, int]:
     """Upload and create an offer. Returns ``202``: accepted, not verified."""
     user = current_user()
     try:
@@ -176,7 +185,8 @@ def upload_offer():
 
 @bp.get("")
 @require_roles("candidate")
-def list_offers():
+def list_offers() -> Response:
+    """List paginated offers belonging to the authenticated candidate."""
     user = current_user()
     status_filter = request.args.get("status")
     if status_filter is not None and status_filter not in OFFER_STATUSES:
@@ -222,14 +232,15 @@ def list_offers():
 
 @bp.get("/<uuid:offer_id>")
 @require_roles("candidate")
-def get_offer(offer_id: uuid.UUID):
+def get_offer(offer_id: uuid.UUID) -> Response:
+    """Return full details and verification history for an owned offer."""
     offer = _require_owned_offer(offer_id)
     return jsonify({"data": _serialize(offer, detail=True)})
 
 
 @bp.get("/<uuid:offer_id>/duplicates")
 @require_roles("candidate")
-def get_offer_duplicates(offer_id: uuid.UUID):
+def get_offer_duplicates(offer_id: uuid.UUID) -> Response:
     """Return SHA-256 exact-duplicate detection results for an owned offer.
 
     The owner learns *whether* their document is an exact duplicate and how
@@ -255,9 +266,12 @@ def get_offer_duplicates(offer_id: uuid.UUID):
 
 @bp.get("/<uuid:offer_id>/document")
 @require_roles("candidate")
-def download_offer_document(offer_id: uuid.UUID):
-    """Stream the original file. Private route: ownership is checked first and
-    the access is audited. No public or signed URL is ever handed out."""
+def download_offer_document(offer_id: uuid.UUID) -> Response:
+    """Stream the original file.
+
+    Private route: ownership is checked first and the access is audited. No
+    public or signed URL is ever handed out.
+    """
     user = current_user()
     offer = _find_owned_offer(offer_id)
     if offer is None:
@@ -310,7 +324,7 @@ def download_offer_document(offer_id: uuid.UUID):
 
 @bp.patch("/<uuid:offer_id>")
 @require_roles("candidate")
-def update_offer_status(offer_id: uuid.UUID):
+def update_offer_status(offer_id: uuid.UUID) -> Response:
     """Let the owner track their offer by marking it Accepted/Declined/Withdrawn."""
     user = current_user()
     offer = _require_owned_offer(offer_id)
@@ -339,7 +353,7 @@ def update_offer_status(offer_id: uuid.UUID):
 
 @bp.post("/<uuid:offer_id>/issuer-confirmation")
 @require_roles("hr", "company_admin")
-def confirm_issued_offer(offer_id: uuid.UUID):
+def confirm_issued_offer(offer_id: uuid.UUID) -> Response:
     """Let a company representative confirm or deny a candidate-uploaded offer.
 
     The caller must be an active member of the company the offer names. A

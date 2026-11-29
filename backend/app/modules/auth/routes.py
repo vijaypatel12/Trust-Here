@@ -1,6 +1,15 @@
-from datetime import datetime, timezone
+"""Authentication and authenticated user profile routes.
 
-from flask import Blueprint, current_app, jsonify, make_response, request
+Provides endpoints on ``bp`` for account registration, credential login,
+refresh-token rotation, and logout, as well as endpoints on ``me_bp`` for
+reading and updating the authenticated caller's profile shell.
+"""
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import UUID
+
+from flask import Blueprint, Response, current_app, jsonify, make_response, request
 from flask_jwt_extended import (
     create_access_token,
     create_refresh_token,
@@ -31,7 +40,19 @@ from app.security.tokens import hash_token
 bp = Blueprint("auth", __name__)
 me_bp = Blueprint("me", __name__)
 
-_MEMBER_ROLES = ("hr", "company_admin")
+_MEMBER_ROLES: tuple[str, ...] = ("hr", "company_admin")
+
+_USER_AGENT_MAX_LENGTH = 255
+_BEARER_PREFIX = "bearer "
+_BEARER_PREFIX_LENGTH = len(_BEARER_PREFIX)
+
+_HTTP_OK = 200
+_HTTP_CREATED = 201
+_HTTP_NO_CONTENT = 204
+_HTTP_UNAUTHORIZED = 401
+_HTTP_FORBIDDEN = 403
+_HTTP_CONFLICT = 409
+_HTTP_UNPROCESSABLE_ENTITY = 422
 
 
 # --------------------------------------------------------------------------- #
@@ -43,7 +64,7 @@ def _company_id_for(user: User) -> str | None:
     return None
 
 
-def _serialize_user(user: User) -> dict:
+def _serialize_user(user: User) -> dict[str, Any]:
     return {
         "id": str(user.id),
         "email": user.email,
@@ -53,7 +74,7 @@ def _serialize_user(user: User) -> dict:
     }
 
 
-def _serialize_me(user: User) -> dict:
+def _serialize_me(user: User) -> dict[str, Any]:
     data = _serialize_user(user)
     data["display_name"] = None
     data["phone"] = None
@@ -68,8 +89,8 @@ def _serialize_me(user: User) -> dict:
 # --------------------------------------------------------------------------- #
 # Token helpers
 # --------------------------------------------------------------------------- #
-def _access_claims(user: User) -> dict:
-    claims = {"role": user.role, "status": user.status}
+def _access_claims(user: User) -> dict[str, Any]:
+    claims: dict[str, Any] = {"role": user.role, "status": user.status}
     company_id = _company_id_for(user)
     if company_id is not None:
         claims["company_id"] = company_id
@@ -80,7 +101,7 @@ def _expires_in() -> int:
     return int(current_app.config["JWT_ACCESS_TOKEN_EXPIRES"].total_seconds())
 
 
-def _refresh_ttl():
+def _refresh_ttl() -> timedelta:
     return current_app.config["JWT_REFRESH_TOKEN_EXPIRES"]
 
 
@@ -93,7 +114,7 @@ def _store_refresh_token(user: User, raw_refresh: str) -> RefreshToken:
         user_id=user.id,
         token_hash=hash_token(raw_refresh),
         expires_at=datetime.now(timezone.utc) + _refresh_ttl(),
-        user_agent=(request.headers.get("User-Agent") or "")[:255] or None,
+        user_agent=(request.headers.get("User-Agent") or "")[:_USER_AGENT_MAX_LENGTH] or None,
         ip_address=_client_ip(),
     )
     db.session.add(row)
@@ -107,7 +128,7 @@ def _client_ip() -> str | None:
     return request.remote_addr
 
 
-def _set_refresh_cookie(response, raw_refresh: str) -> None:
+def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
     set_refresh_cookies(
         response,
         raw_refresh,
@@ -115,7 +136,7 @@ def _set_refresh_cookie(response, raw_refresh: str) -> None:
     )
 
 
-def _token_response(user: User, access_token: str, status: int):
+def _token_response(user: User, access_token: str, status: int) -> Response:
     return make_response(
         jsonify(
             {
@@ -131,7 +152,7 @@ def _token_response(user: User, access_token: str, status: int):
     )
 
 
-def _revoke_all_refresh_tokens(user_id, now: datetime) -> None:
+def _revoke_all_refresh_tokens(user_id: UUID, now: datetime) -> None:
     rows = (
         db.session.execute(
             db.select(RefreshToken).where(
@@ -146,7 +167,7 @@ def _revoke_all_refresh_tokens(user_id, now: datetime) -> None:
         row.revoked_at = now
 
 
-def _safe_decode(raw_token: str) -> dict | None:
+def _safe_decode(raw_token: str) -> dict[str, Any] | None:
     try:
         return decode_token(raw_token, allow_expired=True)
     except Exception:  # noqa: BLE001 - any malformed/expired token is ignored
@@ -157,7 +178,26 @@ def _safe_decode(raw_token: str) -> dict | None:
 # Routes
 # --------------------------------------------------------------------------- #
 @bp.post("/register")
-def register():
+def register() -> Response:
+    """Register a new candidate, HR, or company admin account and issue tokens.
+
+    Purpose:
+        Validates registration data, enforces unique email addresses, creates
+        the user plus the corresponding candidate or HR/company records, and
+        starts an authenticated session.
+
+    Request Body:
+        JSON object with ``email``, ``password``, ``role`` (``"candidate"``,
+        ``"hr"``, or ``"company_admin"``), and ``display_name``. When ``role``
+        is ``"hr"`` or ``"company_admin"``, ``company_legal_name`` and
+        ``company_domain`` are also required.
+
+    Response:
+        201 JSON response containing ``data`` with ``access_token``,
+        ``token_type``, ``expires_in``, and ``user``, with the refresh token
+        set in an HttpOnly cookie. Raises ``APIError`` (409) if the email is
+        already registered.
+    """
     payload = validate_registration(json_body())
 
     if (
@@ -166,7 +206,7 @@ def register():
         is not None
     ):
         raise APIError(
-            "email_taken", "An account with this email already exists.", 409
+            "email_taken", "An account with this email already exists.", _HTTP_CONFLICT
         )
 
     is_candidate = payload["role"] == "candidate"
@@ -215,7 +255,7 @@ def register():
     except IntegrityError:
         db.session.rollback()
         raise APIError(
-            "email_taken", "An account with this email already exists.", 409
+            "email_taken", "An account with this email already exists.", _HTTP_CONFLICT
         ) from None
 
     access_token = _issue_access_token(user)
@@ -225,13 +265,28 @@ def register():
 
     record("auth.register", "allow", actor_user_id=user.id, metadata={"role": user.role})
 
-    response = _token_response(user, access_token, 201)
+    response = _token_response(user, access_token, _HTTP_CREATED)
     _set_refresh_cookie(response, refresh_token)
     return response
 
 
 @bp.post("/login")
-def login():
+def login() -> Response:
+    """Authenticate an existing user with email and password and issue tokens.
+
+    Purpose:
+        Verifies user credentials and ensures the account is not suspended
+        before issuing a new access token and refresh token.
+
+    Request Body:
+        JSON object containing ``email`` and ``password``.
+
+    Response:
+        200 JSON response containing ``data`` with ``access_token``,
+        ``token_type``, ``expires_in``, and ``user``, with the refresh token
+        set in an HttpOnly cookie. Raises ``APIError`` (401) for invalid
+        credentials or (403) if the account is suspended.
+    """
     payload = validate_login(json_body())
 
     user = db.session.execute(
@@ -245,7 +300,9 @@ def login():
             actor_user_id=user.id if user else None,
             metadata={"reason": "invalid_credentials"},
         )
-        raise APIError("invalid_credentials", "Invalid email or password.", 401)
+        raise APIError(
+            "invalid_credentials", "Invalid email or password.", _HTTP_UNAUTHORIZED
+        )
 
     if user.status == "suspended":
         record(
@@ -254,7 +311,9 @@ def login():
             actor_user_id=user.id,
             metadata={"reason": "account_suspended"},
         )
-        raise APIError("account_suspended", "This account has been suspended.", 403)
+        raise APIError(
+            "account_suspended", "This account has been suspended.", _HTTP_FORBIDDEN
+        )
 
     access_token = _issue_access_token(user)
     refresh_token = create_refresh_token(identity=str(user.id))
@@ -263,19 +322,35 @@ def login():
 
     record("auth.login", "allow", actor_user_id=user.id)
 
-    response = _token_response(user, access_token, 200)
+    response = _token_response(user, access_token, _HTTP_OK)
     _set_refresh_cookie(response, refresh_token)
     return response
 
 
 @bp.post("/refresh")
 @jwt_required(refresh=True, locations=["cookies"])
-def refresh():
+def refresh() -> Response:
+    """Rotate the caller's refresh token and issue a fresh access token.
+
+    Purpose:
+        Validates the server-side refresh token record, detects replay of
+        already-revoked tokens by revoking the user's token family, and issues
+        a rotated refresh token alongside a new access token.
+
+    Request Body:
+        None. Expects the refresh JWT in the configured refresh cookie.
+
+    Response:
+        200 JSON response containing ``data`` with ``access_token``,
+        ``token_type``, ``expires_in``, and ``user``, with the rotated refresh
+        token set in an HttpOnly cookie. Raises ``APIError`` (401) when the
+        token is missing, unknown, revoked, or expired, or (403) if suspended.
+    """
     raw_refresh = request.cookies.get(
         current_app.config["JWT_REFRESH_COOKIE_NAME"]
     )
     if not raw_refresh:
-        raise APIError("unauthorized", "Authentication failed.", 401)
+        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
 
     now = datetime.now(timezone.utc)
     row = db.session.execute(
@@ -285,7 +360,7 @@ def refresh():
     ).scalar_one_or_none()
 
     if row is None:
-        raise APIError("unauthorized", "Authentication failed.", 401)
+        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
 
     if row.revoked_at is not None:
         # A rotated token was replayed: assume theft and burn the whole family.
@@ -297,16 +372,18 @@ def refresh():
             actor_user_id=row.user_id,
             metadata={"reason": "refresh_reuse_detected"},
         )
-        raise APIError("unauthorized", "Authentication failed.", 401)
+        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
 
     if row.expires_at <= now:
-        raise APIError("unauthorized", "Authentication failed.", 401)
+        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
 
     user = db.session.get(User, row.user_id)
     if user is None:
-        raise APIError("unauthorized", "Authentication failed.", 401)
+        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
     if user.status == "suspended":
-        raise APIError("account_suspended", "This account has been suspended.", 403)
+        raise APIError(
+            "account_suspended", "This account has been suspended.", _HTTP_FORBIDDEN
+        )
 
     access_token = _issue_access_token(user)
     new_refresh = create_refresh_token(identity=str(user.id))
@@ -318,23 +395,33 @@ def refresh():
 
     record("auth.refresh", "allow", actor_user_id=user.id)
 
-    response = _token_response(user, access_token, 200)
+    response = _token_response(user, access_token, _HTTP_OK)
     _set_refresh_cookie(response, new_refresh)
     return response
 
 
 @bp.post("/logout")
-def logout():
+def logout() -> Response:
     """Revoke the caller's refresh token and blocklist the access token.
 
-    Both locations are optional so the client can always clear its session,
-    even if one of the tokens has already expired.
+    Purpose:
+        Invalidates the current session by blocklisting the access token's JTI
+        and revoking the refresh token record. Both locations are optional so
+        the client can always clear its session, even if one of the tokens has
+        already expired.
+
+    Request Body:
+        None. Optionally inspects the ``Authorization: Bearer <token>`` header
+        and the configured refresh cookie.
+
+    Response:
+        204 empty response with refresh cookies cleared.
     """
     identity = None
 
     auth_header = request.headers.get("Authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        payload = _safe_decode(auth_header[7:].strip())
+    if auth_header.lower().startswith(_BEARER_PREFIX):
+        payload = _safe_decode(auth_header[_BEARER_PREFIX_LENGTH:].strip())
         if payload and payload.get("type") == "access":
             jti = payload.get("jti")
             subject = payload.get("sub")
@@ -366,7 +453,7 @@ def logout():
     if identity:
         record("auth.logout", "allow", actor_user_id=identity)
 
-    response = make_response("", 204)
+    response = make_response("", _HTTP_NO_CONTENT)
     unset_refresh_cookies(response)
     return response
 
@@ -376,13 +463,42 @@ def logout():
 # --------------------------------------------------------------------------- #
 @me_bp.get("")
 @require_auth(require_active=False)
-def read_me():
+def read_me() -> Response:
+    """Return the authenticated caller's user and profile summary.
+
+    Purpose:
+        Fetches the current user's identity and profile shell fields,
+        including pending accounts.
+
+    Request Body:
+        None.
+
+    Response:
+        200 JSON response containing ``data`` with ``id``, ``email``, ``role``,
+        ``status``, ``company_id``, ``display_name``, and ``phone``.
+    """
     return jsonify({"data": _serialize_me(current_user())})
 
 
 @me_bp.patch("")
 @require_auth(require_active=False)
-def update_me():
+def update_me() -> Response:
+    """Update editable profile fields for the authenticated caller.
+
+    Purpose:
+        Allows the current user to update their ``display_name`` and, for
+        candidates, their ``phone`` number.
+
+    Request Body:
+        Non-empty JSON object containing one or more of ``display_name`` and
+        ``phone`` (candidate profiles only).
+
+    Response:
+        200 JSON response containing ``data`` with the updated user profile
+        fields. Raises ``APIError`` (422) if unsupported fields are supplied,
+        the body is empty, validation fails, or ``phone`` is sent for a
+        non-candidate role.
+    """
     user = current_user()
     payload = json_body()
 
@@ -391,11 +507,15 @@ def update_me():
         raise APIError(
             "validation_error",
             "Unsupported fields in request.",
-            422,
+            _HTTP_UNPROCESSABLE_ENTITY,
             {field: "not updatable" for field in sorted(unknown)},
         )
     if not payload:
-        raise APIError("validation_error", "No updatable fields were provided.", 422)
+        raise APIError(
+            "validation_error",
+            "No updatable fields were provided.",
+            _HTTP_UNPROCESSABLE_ENTITY,
+        )
 
     if "display_name" in payload:
         name = validate_display_name(payload["display_name"])
@@ -409,7 +529,7 @@ def update_me():
             raise APIError(
                 "validation_error",
                 "Phone can only be set on a candidate profile.",
-                422,
+                _HTTP_UNPROCESSABLE_ENTITY,
                 {"phone": "not supported for this role"},
             )
         user.candidate_profile.phone = validate_phone(payload["phone"])

@@ -1,3 +1,35 @@
+"""Database models package exporting all ORM model classes.
+
+Exported models:
+    - AuditLog
+    - BlacklistAppeal
+    - BlacklistRecord
+    - CandidatePrivacySetting
+    - CandidateProfile
+    - Company
+    - ConsentRequest
+    - Evidence
+    - FraudInvestigationEvent
+    - FraudReport
+    - HRProfile
+    - IssuerConfirmation
+    - Notification
+    - Offer
+    - OfferExtraction
+    - OfferQRToken
+    - OfferVerification
+    - PrivacyAccessLog
+    - PrivacyGrant
+    - QRScanLog
+    - RefreshToken
+    - TokenBlocklist
+    - TrustScoreHistory
+    - User
+    - VerificationDecision
+    - VerificationSignal
+    - VerificationSubmission
+"""
+
 from app.models.audit import AuditLog, Notification
 from app.models.consent import ConsentRequest
 from app.models.extraction import OfferExtraction, VerificationSubmission
@@ -28,6 +60,7 @@ __all__ = [
     "AuditLog",
     "BlacklistAppeal",
     "BlacklistRecord",
+    "CandidatePrivacySetting",
     "CandidateProfile",
     "Company",
     "ConsentRequest",
@@ -41,6 +74,8 @@ __all__ = [
     "OfferExtraction",
     "OfferQRToken",
     "OfferVerification",
+    "PrivacyAccessLog",
+    "PrivacyGrant",
     "QRScanLog",
     "RefreshToken",
     "TokenBlocklist",
