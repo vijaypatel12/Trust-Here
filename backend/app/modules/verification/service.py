@@ -189,6 +189,20 @@ def _append_status(
 
 
 # --------------------------------------------------------------------------- #
+# Trust score refresh
+# --------------------------------------------------------------------------- #
+def _refresh_trust_score(offer: Offer) -> None:
+    """Recompute the offer's trust score after its verification status changed.
+
+    Imported lazily so the trust-score service (which depends on this package's
+    signals engine) does not create an import cycle.
+    """
+    from app.modules.trust_score import service as trust_score_service
+
+    trust_score_service.record_trust_score(offer)
+
+
+# --------------------------------------------------------------------------- #
 # Human decisions
 # --------------------------------------------------------------------------- #
 def record_decision(
@@ -276,6 +290,8 @@ def record_decision(
         )
 
     db.session.commit()
+    if status is not None:
+        _refresh_trust_score(offer)
     return row
 
 
@@ -323,7 +339,8 @@ def record_issuer_confirmation(
     db.session.add(row)
     db.session.flush()
 
-    if result == "denied" and not has_admin_verify_decision(offer):
+    moved_to_rejected = result == "denied" and not has_admin_verify_decision(offer)
+    if moved_to_rejected:
         _append_status(
             offer,
             REJECTED,
@@ -333,6 +350,8 @@ def record_issuer_confirmation(
 
     db.session.commit()
 
+    if moved_to_rejected:
+        _refresh_trust_score(offer)
     if result == "confirmed":
         emit_signal(offer)
 
@@ -356,6 +375,7 @@ def expire_offer(
         note=note or "The verification window elapsed.",
     )
     db.session.commit()
+    _refresh_trust_score(offer)
     return True
 
 

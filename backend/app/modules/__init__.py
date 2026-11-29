@@ -11,7 +11,10 @@ from app.modules.consent.routes import bp as consent_bp
 from app.modules.fraud.routes import bp as fraud_bp
 from app.modules.hr.routes import bp as hr_bp
 from app.modules.offers.routes import bp as offers_bp
+from app.modules.privacy.routes import bp as privacy_bp
+from app.modules.trust_score.routes import bp as trust_score_bp
 from app.modules.verification.routes import bp as verification_bp
+from app.services.scam_alert.routes import bp as scam_alert_bp
 
 
 def register_blueprints(app: Flask) -> None:
@@ -22,8 +25,11 @@ def register_blueprints(app: Flask) -> None:
     app.register_blueprint(hr_bp, url_prefix="/api/v1/hr")
     app.register_blueprint(companies_bp, url_prefix="/api/v1/companies")
     app.register_blueprint(offers_bp, url_prefix="/api/v1/offers")
+    app.register_blueprint(trust_score_bp, url_prefix="/api/v1/offers")
     app.register_blueprint(verification_bp, url_prefix="/api/v1/verification")
     app.register_blueprint(consent_bp, url_prefix="/api/v1/consents")
+    app.register_blueprint(privacy_bp, url_prefix="/api/privacy")
+    app.register_blueprint(scam_alert_bp, url_prefix="/api/scam-alert")
     app.register_blueprint(fraud_bp, url_prefix="/api/v1/fraud-reports")
     app.register_blueprint(blacklist_bp, url_prefix="/api/v1/blacklist")
     app.register_blueprint(admin_bp, url_prefix="/api/v1/admin")

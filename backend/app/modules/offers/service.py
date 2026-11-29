@@ -147,8 +147,12 @@ def ingest_offer(
 
     # Produce the first deterministic signal set for the review queue. Rules
     # only flag; this never changes the offer's verification status.
+    from app.modules.trust_score import service as trust_score_service
     from app.modules.verification.service import emit_signal
 
     emit_signal(offer)
+    # Snapshot the initial trust score so the offer has a baseline to compare
+    # against once its verification status changes.
+    trust_score_service.record_trust_score(offer)
 
     return offer

@@ -10,7 +10,13 @@ from app.models.fraud import (
 )
 from app.models.identity import CandidateProfile, Company, HRProfile, User
 from app.models.offers import Offer, OfferVerification
+from app.models.privacy import (
+    CandidatePrivacySetting,
+    PrivacyAccessLog,
+    PrivacyGrant,
+)
 from app.models.tokens import RefreshToken, TokenBlocklist
+from app.models.trust_score import TrustScoreHistory
 from app.models.verification import (
     IssuerConfirmation,
     VerificationDecision,
@@ -35,6 +41,7 @@ __all__ = [
     "OfferVerification",
     "RefreshToken",
     "TokenBlocklist",
+    "TrustScoreHistory",
     "User",
     "VerificationDecision",
     "VerificationSignal",
