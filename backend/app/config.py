@@ -81,11 +81,21 @@ def _access_token_ttl() -> timedelta:
 
 def _database_uri() -> str:
     """Return a SQLAlchemy-compatible database URI (normalizing Render Postgres URLs)."""
-    uri = _require("DATABASE_URL")
+    uri = _require("DATABASE_URL").strip().strip("\"'")
+    if uri.startswith("DATABASE_URL="):
+        uri = uri[len("DATABASE_URL=") :].strip().strip("\"'")
+    if uri.startswith("psql "):
+        uri = uri[len("psql ") :].strip().strip("\"'")
     if uri.startswith("postgres://"):
         return "postgresql+psycopg://" + uri[len("postgres://") :]
     if uri.startswith("postgresql://"):
         return "postgresql+psycopg://" + uri[len("postgresql://") :]
+    if "://" not in uri:
+        raise RuntimeError(
+            "DATABASE_URL must be a valid connection URL (for example "
+            "'postgresql://user:password@host/dbname'). Copy the Internal "
+            "Database URL from your Render PostgreSQL dashboard."
+        )
     return uri
 
 
