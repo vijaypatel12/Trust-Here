@@ -15,6 +15,7 @@ from app.models.privacy import (
     PrivacyAccessLog,
     PrivacyGrant,
 )
+from app.models.qr import OfferQRToken, QRScanLog
 from app.models.tokens import RefreshToken, TokenBlocklist
 from app.models.trust_score import TrustScoreHistory
 from app.models.verification import (
@@ -38,7 +39,9 @@ __all__ = [
     "Notification",
     "Offer",
     "OfferExtraction",
+    "OfferQRToken",
     "OfferVerification",
+    "QRScanLog",
     "RefreshToken",
     "TokenBlocklist",
     "TrustScoreHistory",

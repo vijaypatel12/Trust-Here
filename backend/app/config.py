@@ -27,6 +27,15 @@ def _cors_origins() -> list[str]:
     return origins
 
 
+def _frontend_url() -> str:
+    raw = os.getenv("FRONTEND_URL", "").strip()
+    if raw:
+        return raw.rstrip("/")
+    # Fall back to the first configured CORS origin (the dev frontend), so a QR
+    # verification link points somewhere sensible without extra configuration.
+    return _cors_origins()[0].rstrip("/")
+
+
 def _positive_int(name: str, default: int) -> int:
     raw = os.getenv(name, str(default)).strip()
     try:
@@ -101,6 +110,24 @@ def configuration_for(app_env: str | None = None) -> dict:
         "JWT_COOKIE_CSRF_PROTECT": False,
         "PROPAGATE_EXCEPTIONS": False,
         "CORS_ORIGINS": _cors_origins(),
+        # QR-based offer verification. The QR payload is only
+        # ``<FRONTEND_URL>/verify/<token>`` - offer data never travels in it.
+        "FRONTEND_URL": _frontend_url(),
+        "QR_TOKEN_BYTES": _positive_int("QR_TOKEN_BYTES", 32),
+        "QR_TOKEN_TTL_DAYS": _positive_int("QR_TOKEN_TTL_DAYS", 30),
+        # Optional salt for hashing the client IP recorded against each scan.
+        # Falls back to the app secret when unset. Raw IPs are never stored.
+        "QR_IP_HASH_SALT": os.getenv("QR_IP_HASH_SALT", "").strip() or None,
+        "QR_PUBLIC_RATE_LIMIT": os.getenv(
+            "QR_PUBLIC_RATE_LIMIT", "60 per minute"
+        ).strip(),
+        # Flask-Limiter. Explicit in-memory storage avoids the "no storage
+        # configured" warning; point RATELIMIT_STORAGE_URI at Redis in prod.
+        "RATELIMIT_ENABLED": os.getenv("RATELIMIT_ENABLED", "1") == "1",
+        "RATELIMIT_STORAGE_URI": os.getenv(
+            "RATELIMIT_STORAGE_URI", "memory://"
+        ).strip(),
+        "RATELIMIT_HEADERS_ENABLED": True,
         # Private document storage, deliberately outside any static route.
         "DOCUMENT_STORAGE_ROOT": _storage_root(),
         "MAX_UPLOAD_BYTES": _max_upload_bytes(),

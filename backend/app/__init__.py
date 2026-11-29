@@ -3,7 +3,7 @@ from flask import Flask
 from app.cli import register_cli
 from app.config import configuration_for
 from app.errors import register_error_handlers
-from app.extensions import cors, db, jwt, migrate
+from app.extensions import cors, db, jwt, limiter, migrate
 from app.modules import register_blueprints
 from app.security.jwt_callbacks import register_jwt_callbacks
 
@@ -15,6 +15,7 @@ def create_app(app_env: str | None = None) -> Flask:
     db.init_app(app)
     migrate.init_app(app, db)
     jwt.init_app(app)
+    limiter.init_app(app)
     cors.init_app(
         app,
         resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}},
