@@ -1,0 +1,601 @@
+"""Deterministic parser extracting offer letter fields from PyMuPDF/EasyOCR text."""
+
+from __future__ import annotations
+
+import calendar
+import re
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from typing import Sequence
+
+from app.extraction.types import (
+    ExtractedField,
+    ExtractedLine,
+    PageExtraction,
+)
+
+_SPLIT_LABEL_LOOKAHEAD = (
+    r"(?:Candidate(?:'s)?\s+Name|Applicant\s+Name|Employee\s+Name|"
+    r"Recipient\s+Name|Full\s+Name|Company\s+Name|Organization\s+Name|Organisation\s+Name|"
+    r"Organization|Organisation|Employer(?:\s+Name)?|Issued\s+By|"
+    r"Job\s+Role|Job\s+Title|Role\s+Title|Position(?:\s+Title)?|Designation|Role|"
+    r"Annual\s+Fixed\s+(?:Compensation|Pay|CTC|Salary)|Fixed\s+(?:Compensation|Pay|CTC|Salary|Component)|"
+    r"Base\s+(?:Salary|Pay)|"
+    r"Annual\s+Variable\s+(?:Compensation|Pay|CTC|Bonus)|Variable\s+(?:Compensation|Pay|CTC|Bonus|Incentive)|"
+    r"Performance\s+Bonus|Target\s+Bonus|Total\s+CTC|Annual\s+CTC|Cost\s+to\s+Company|CTC|"
+    r"Offer\s+(?:Reference\s+)?(?:ID|Id|No\.?|Number|Ref(?:\.?\s*No\.?)?)|Reference\s+(?:ID|No\.?)|Ref\.?\s*No\.?|"
+    r"Offer\s+Issue\s+Date|Date\s+of\s+Issue|Issue\s+Date|Issued\s+(?:On|Date)|Offer\s+Date|"
+    r"Expected\s+Joining\s+Date|Joining\s+Date|Date\s+of\s+Joining|Start\s+Date|DOJ|Date)"
+    r"\s*[:\-]"
+)
+
+_SEGMENT_SPLIT_RE = re.compile(
+    rf"\s*\|\s*|\t+|\s{{2,}}(?={_SPLIT_LABEL_LOOKAHEAD})",
+    re.IGNORECASE,
+)
+
+# Parse order checks Fixed/Variable labels before CTC to ensure "Fixed CTC" never matches CTC.
+_PARSE_FIELD_ORDER: tuple[str, ...] = (
+    "candidate_name",
+    "company_name",
+    "job_role",
+    "fixed_compensation",
+    "variable_compensation",
+    "ctc",
+    "offer_id",
+    "offer_issue_date",
+    "joining_date",
+)
+
+_PLACEHOLDER_VALUES = frozenset(
+    {
+        "n/a",
+        "na",
+        "nil",
+        "none",
+        "null",
+        "tbd",
+        "to be decided",
+        "to be announced",
+        "tba",
+        "unknown",
+        "-",
+        "--",
+        "---",
+        "xxxx",
+    }
+)
+
+_GENERIC_SALUTATIONS = frozenset(
+    {
+        "candidate",
+        "applicant",
+        "recipient",
+        "sir",
+        "madam",
+        "sir/madam",
+        "team",
+        "all",
+        "user",
+        "friend",
+    }
+)
+
+_MONTHS: dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+# Stop tail capture if another field label appears on the same line after spacing.
+_NEXT_LABEL_STOP = (
+    r"(?=\s{2,}(?:Candidate\s+Name|Employee\s+Name|Applicant\s+Name|"
+    r"Company\s+Name|Organization|Organisation|Job\s+Role|Job\s+Title|Role\s+Title|"
+    r"Position|Designation|Offer\s+ID|Offer\s+Ref|Offer\s+No|Reference\s+No|"
+    r"Offer\s+Issue\s+Date|Issue\s+Date|Issued\s+On|Date\s+of\s+Issue|"
+    r"Joining\s+Date|Date\s+of\s+Joining|Start\s+Date|DOJ|"
+    r"Total\s+CTC|Annual\s+CTC|Cost\s+to\s+Company|CTC|"
+    r"Fixed\s+(?:Compensation|Pay|CTC|Salary)|Base\s+(?:Salary|Pay)|"
+    r"Variable\s+(?:Compensation|Pay|Bonus)|Performance\s+Bonus|Target\s+Bonus)"
+    r"\s*[:\-]|$)"
+)
+
+_LABEL_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    "candidate_name": (
+        re.compile(
+            rf"^(?:Candidate(?:'s)?\s+Name|Applicant\s+Name|Employee\s+Name|"
+            rf"Recipient\s+Name|Name\s+of\s+(?:the\s+)?Candidate|Full\s+Name)\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"^Name\s*[:\-]\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "company_name": (
+        re.compile(
+            rf"^(?:Company\s+Name|Organization\s+Name|Organisation\s+Name|"
+            rf"Employer\s+Name|Employer|Organization|Organisation|"
+            rf"Issuing\s+Company|Issued\s+By)\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"^Company\s*[:\-]\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "job_role": (
+        re.compile(
+            rf"^(?:Job\s+Role|Job\s+Title|Role\s+Title|Position\s+Title|"
+            rf"Position\s+Offered|Designation|Job\s+Position)\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"^(?:Role|Position|Title)\s*[:\-]\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "fixed_compensation": (
+        re.compile(
+            rf"^(?:Annual\s+Fixed\s+(?:Compensation|Pay|CTC|Salary)|"
+            rf"Fixed\s+(?:Compensation|Pay|CTC|Salary|Component)|"
+            rf"Annual\s+Base\s+(?:Salary|Pay|Compensation)|"
+            rf"Base\s+(?:Salary|Pay|Compensation))\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "variable_compensation": (
+        re.compile(
+            rf"^(?:Annual\s+Variable\s+(?:Compensation|Pay|CTC|Bonus)|"
+            rf"Variable\s+(?:Compensation|Pay|CTC|Salary|Component|Bonus|Incentive)|"
+            rf"Performance\s+Bonus|Target\s+(?:Variable\s+)?Bonus|"
+            rf"Annual\s+(?:Bonus|Incentive))\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "ctc": (
+        re.compile(
+            rf"^(?:Total\s+CTC|Annual\s+CTC|Gross\s+CTC|"
+            rf"Total\s+Cost\s+to\s+Company|Cost\s+to\s+Company|"
+            rf"Total\s+(?:Annual\s+)?Compensation|Annual\s+Compensation|"
+            rf"Total\s+Package|Gross\s+Annual\s+(?:Salary|Compensation))\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"^(?<!Fixed\s)(?<!Variable\s)CTC(?:\s*\(Annual\))?\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "offer_id": (
+        re.compile(
+            rf"^(?:Offer\s+(?:Reference\s+)?(?:ID|Id|No\.?|Number|Code)|"
+            rf"Offer\s+Ref(?:\.?\s*No\.?)?|Letter\s+(?:ID|Ref(?:\.?\s*No\.?)?)|"
+            rf"Reference\s+(?:ID|No\.?|Number)|Ref\.?\s*No\.?)\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "offer_issue_date": (
+        re.compile(
+            rf"^(?:Offer\s+Issue\s+Date|Date\s+of\s+Issue|Issue\s+Date|"
+            rf"Issued\s+(?:On|Date)|Offer\s+Date|Letter\s+Date)\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"^Date\s*[:\-]\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+    "joining_date": (
+        re.compile(
+            rf"^(?:Expected\s+Joining\s+Date|Proposed\s+Joining\s+Date|"
+            rf"Joining\s+Date|Date\s+of\s+Joining|DOJ|Start\s+Date|"
+            rf"(?:Date\s+of\s+)?Commencement(?:\s+Date)?|Reporting\s+Date)\s*[:\-]?\s*(.*?){_NEXT_LABEL_STOP}",
+            re.IGNORECASE,
+        ),
+    ),
+}
+
+_ALL_HEADER_LABEL_RE = re.compile(
+    r"^(?:Candidate(?:'s)?\s+Name|Applicant\s+Name|Employee\s+Name|"
+    r"Company\s+Name|Organization|Organisation|Job\s+Role|Job\s+Title|"
+    r"Position|Designation|Total\s+CTC|Annual\s+CTC|Cost\s+to\s+Company|CTC|"
+    r"Fixed\s+(?:Compensation|Pay|CTC|Salary)|Base\s+(?:Salary|Pay)|"
+    r"Variable\s+(?:Compensation|Pay|Bonus)|Performance\s+Bonus|Target\s+Bonus|"
+    r"Offer\s+(?:ID|Ref|No)|Offer\s+Issue\s+Date|Issue\s+Date|Issued\s+On|"
+    r"Joining\s+Date|Date\s+of\s+Joining|Start\s+Date|DOJ)\s*[:\-]?",
+    re.IGNORECASE,
+)
+
+# Prose fallback regexes for unstructured offer letters
+_SALUTATION_RE = re.compile(
+    r"^\s*Dear\s+(?:(?:Mr|Ms|Mrs|Dr|Mx)\.?\s+)?([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})\s*[,:]?\s*$"
+)
+_COMPANY_SUFFIX_RE = re.compile(
+    r"\b(?:Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|Inc\.?|Corp\.?|"
+    r"Corporation|LLP|LLC|Technologies|Solutions|Systems|Consulting)\b",
+    re.IGNORECASE,
+)
+_COMPANY_PROSE_RE = re.compile(
+    r"(?:welcome\s+to|on\s+behalf\s+of|offer\s+of\s+employment\s+(?:with|at|from)|"
+    r"employment\s+with)\s+([A-Z][A-Za-z0-9&.,'()\-\s]{2,80}?)"
+    r"(?=\s*(?:for\s+the\s+(?:role|position)|as\s+(?:a|an)\b|\.|,|!|\n|$))",
+    re.IGNORECASE,
+)
+_ROLE_PROSE_RE = re.compile(
+    r"(?:offer\s+you\s+the\s+(?:role|position)\s+of|position\s+of|role\s+of|"
+    r"appointed\s+as|designated\s+as|employment\s+as)\s+"
+    r"([A-Z][A-Za-z0-9/+&.,\-\s]{2,70}?)"
+    r"(?=\s*(?:with|at|in|effective|starting|on|from|\.|,|!|\n|$))",
+    re.IGNORECASE,
+)
+_JOINING_PROSE_RE = re.compile(
+    r"(?:expected\s+to\s+join\s+(?:us\s+)?on(?:\s+or\s+before)?|"
+    r"join(?:ing)?\s+(?:on|date\s+will\s+be)|commence(?:ment)?\s+on|"
+    r"start\s+on)\s+([A-Za-z0-9,/\-\s]{6,32}?)(?=\s*(?:\.|;|$|\n|at\b|with\b))",
+    re.IGNORECASE,
+)
+_CTC_PROSE_RE = re.compile(
+    r"(?:total\s+(?:annual\s+)?(?:cost\s+to\s+company|CTC|compensation)|annual\s+CTC)\s+"
+    r"(?:will\s+be|is|of)\s+([^\n.;]{3,50})",
+    re.IGNORECASE,
+)
+
+# Date parsing helpers
+_ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
+_SLASH_DATE_RE = re.compile(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\b")
+_DMY_WORD_DATE_RE = re.compile(
+    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9}),?\s+(\d{4})\b",
+    re.IGNORECASE,
+)
+_MDY_WORD_DATE_RE = re.compile(
+    r"\b([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b",
+    re.IGNORECASE,
+)
+
+# Monetary parsing helpers
+_CURRENCY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:₹|\bINR\b|\bRs\.?\b)", re.IGNORECASE), "INR"),
+    (re.compile(r"(?:\$|\bUSD\b)", re.IGNORECASE), "USD"),
+    (re.compile(r"(?:€|\bEUR\b)", re.IGNORECASE), "EUR"),
+    (re.compile(r"(?:£|\bGBP\b)", re.IGNORECASE), "GBP"),
+)
+_AMOUNT_RE = re.compile(
+    r"(-?\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)\s*"
+    r"(?:(LPA|Lakhs?(?:\s+per\s+annum)?|Cr(?:ores?)?|K\b))?",
+    re.IGNORECASE,
+)
+
+
+def _expand_segments(pages: Sequence[PageExtraction]) -> list[ExtractedLine]:
+    segments: list[ExtractedLine] = []
+    for page in pages:
+        for line in page.lines:
+            parts = _SEGMENT_SPLIT_RE.split(line.text)
+            for part in parts:
+                cleaned = part.strip()
+                if cleaned:
+                    segments.append(
+                        ExtractedLine(
+                            page_number=line.page_number,
+                            text=cleaned,
+                            source=line.source,
+                            confidence=line.confidence,
+                        )
+                    )
+    return segments
+
+
+def _clean_captured_text(value: str) -> str:
+    cleaned = value.strip().lstrip(":-|").strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip(" ;|")
+
+
+def _is_placeholder(value: str) -> bool:
+    return value.strip().lower() in _PLACEHOLDER_VALUES
+
+
+def parse_date_value(raw: str) -> tuple[str, date | None]:
+    """Normalize a date substring if present; preserve raw token for validation."""
+    text = _clean_captured_text(raw)
+
+    match = _ISO_DATE_RE.search(text)
+    if match:
+        y, m, d = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        token = match.group(0)
+        try:
+            return token, date(y, m, d)
+        except ValueError:
+            return token, None
+
+    match = _DMY_WORD_DATE_RE.search(text)
+    if match:
+        day_val = int(match.group(1))
+        month_val = _MONTHS.get(match.group(2).lower())
+        year_val = int(match.group(3))
+        token = match.group(0)
+        if month_val:
+            try:
+                return token, date(year_val, month_val, day_val)
+            except ValueError:
+                return token, None
+
+    match = _MDY_WORD_DATE_RE.search(text)
+    if match:
+        month_val = _MONTHS.get(match.group(1).lower())
+        day_val = int(match.group(2))
+        year_val = int(match.group(3))
+        token = match.group(0)
+        if month_val:
+            try:
+                return token, date(year_val, month_val, day_val)
+            except ValueError:
+                return token, None
+
+    match = _SLASH_DATE_RE.search(text)
+    if match:
+        first, second, year_val = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        token = match.group(0)
+        if first > 12 and 1 <= second <= 12:
+            day_val, month_val = first, second
+        elif second > 12 and 1 <= first <= 12:
+            month_val, day_val = first, second
+        else:
+            day_val, month_val = first, second
+        try:
+            last_day = calendar.monthrange(year_val, month_val)[1] if 1 <= month_val <= 12 else 0
+            if day_val > last_day or not (1 <= month_val <= 12):
+                return token, None
+            return token, date(year_val, month_val, day_val)
+        except ValueError:
+            return token, None
+
+    return text, None
+
+
+def parse_money_value(
+    raw: str, *, allow_zero: bool = False
+) -> tuple[Decimal | None, str | None, str | None]:
+    """Parse monetary text into ``(normalized_amount, currency, pay_period)``."""
+    text = _clean_captured_text(raw)
+    if not text:
+        return None, None, None
+
+    currency: str | None = None
+    for pattern, code in _CURRENCY_PATTERNS:
+        if pattern.search(text):
+            currency = code
+            break
+    if currency is None and re.search(r"\b\d{1,2},\d{2},\d{3}\b", text):
+        # Indian numbering system (xx,xx,xxx) when currency glyph was dropped by PDF font/OCR.
+        currency = "INR"
+
+    lowered = text.lower()
+    if any(tok in lowered for tok in ("/month", "per month", "p.m.", "monthly")):
+        pay_period = "monthly"
+    elif any(tok in lowered for tok in ("/year", "/annum", "per annum", "p.a.", "lpa", "annual", "yr")):
+        pay_period = "annual"
+    else:
+        pay_period = "annual"
+
+    if allow_zero and re.fullmatch(r"(?:nil|zero|none|₹?\s*0(?:\.0+)?)", text, re.IGNORECASE):
+        return Decimal("0.00"), currency or "INR", pay_period
+
+    match = _AMOUNT_RE.search(text)
+    if not match:
+        return None, currency, pay_period
+
+    num_str = match.group(1).replace(",", "")
+    unit = (match.group(2) or "").strip().lower()
+
+    try:
+        amount = Decimal(num_str)
+    except InvalidOperation:
+        return None, currency, pay_period
+
+    if unit.startswith("lpa") or unit.startswith("lakh"):
+        amount *= Decimal("100000")
+        currency = currency or "INR"
+        pay_period = "annual"
+    elif unit.startswith("cr"):
+        amount *= Decimal("10000000")
+        currency = currency or "INR"
+        pay_period = "annual"
+    elif unit == "k":
+        amount *= Decimal("1000")
+
+    return amount.quantize(Decimal("0.01")), currency, pay_period
+
+
+def _parse_offer_id_token(raw: str) -> str:
+    text = _clean_captured_text(raw)
+    match = re.search(r"([A-Za-z0-9][A-Za-z0-9\-/_.]{1,62})", text)
+    if not match:
+        return text
+    return match.group(1).strip(".,;")
+
+
+def _build_field(field_name: str, raw_value: str, line: ExtractedLine) -> ExtractedField:
+    raw_clean = _clean_captured_text(raw_value)
+    if field_name in {"offer_issue_date", "joining_date"}:
+        token, parsed_date = parse_date_value(raw_clean)
+        return ExtractedField(
+            name=field_name,
+            raw_value=token,
+            normalized_value=parsed_date,
+            confidence=line.confidence,
+            source=line.source,
+            page_number=line.page_number,
+        )
+
+    if field_name in {"ctc", "fixed_compensation", "variable_compensation"}:
+        amount, currency, pay_period = parse_money_value(
+            raw_clean, allow_zero=(field_name == "variable_compensation")
+        )
+        return ExtractedField(
+            name=field_name,
+            raw_value=raw_clean,
+            normalized_value=amount,
+            currency=currency,
+            pay_period=pay_period,
+            confidence=line.confidence,
+            source=line.source,
+            page_number=line.page_number,
+        )
+
+    if field_name == "offer_id":
+        normalized_id = _parse_offer_id_token(raw_clean)
+        return ExtractedField(
+            name=field_name,
+            raw_value=raw_clean,
+            normalized_value=normalized_id,
+            confidence=line.confidence,
+            source=line.source,
+            page_number=line.page_number,
+        )
+
+    return ExtractedField(
+        name=field_name,
+        raw_value=raw_clean,
+        normalized_value=raw_clean,
+        confidence=line.confidence,
+        source=line.source,
+        page_number=line.page_number,
+    )
+
+
+class OfferFieldParser:
+    """Extracts the 9 OfferTrust offer fields from embedded or OCR'd pages."""
+
+    def parse(self, pages: Sequence[PageExtraction]) -> dict[str, ExtractedField]:
+        segments = _expand_segments(pages)
+        extracted: dict[str, ExtractedField] = {}
+
+        # Tier 1: explicit labelled fields (with next-line continuation support).
+        for idx, line in enumerate(segments):
+            matched_line = False
+            for field_name in _PARSE_FIELD_ORDER:
+                if field_name in extracted:
+                    continue
+                for pattern in _LABEL_PATTERNS[field_name]:
+                    match = pattern.search(line.text)
+                    if not match:
+                        continue
+                    candidate_val = _clean_captured_text(match.group(1))
+                    target_line = line
+
+                    if not candidate_val and idx + 1 < len(segments):
+                        next_line = segments[idx + 1]
+                        if (
+                            next_line.page_number == line.page_number
+                            and not _ALL_HEADER_LABEL_RE.match(next_line.text)
+                        ):
+                            candidate_val = _clean_captured_text(next_line.text)
+                            target_line = next_line
+
+                    if not candidate_val:
+                        continue
+
+                    if _is_placeholder(candidate_val) and not (
+                        field_name == "variable_compensation"
+                        and candidate_val.strip().lower() in {"nil", "zero"}
+                    ):
+                        # Preserve explicit placeholder as normalized_value=None for validator visibility
+                        extracted[field_name] = ExtractedField(
+                            name=field_name,
+                            raw_value=candidate_val,
+                            normalized_value=None,
+                            confidence=target_line.confidence,
+                            source=target_line.source,
+                            page_number=target_line.page_number,
+                        )
+                    else:
+                        extracted[field_name] = _build_field(
+                            field_name, candidate_val, target_line
+                        )
+                    matched_line = True
+                    break
+                if matched_line:
+                    break
+
+        # Tier 2: contextual / letterhead / prose fallback for unlabelled documents.
+        self._apply_fallbacks(segments, extracted)
+        return extracted
+
+    def _apply_fallbacks(
+        self,
+        segments: Sequence[ExtractedLine],
+        extracted: dict[str, ExtractedField],
+    ) -> None:
+        if "candidate_name" not in extracted:
+            for line in segments:
+                sal = _SALUTATION_RE.match(line.text)
+                if sal:
+                    name = _clean_captured_text(sal.group(1))
+                    if name.lower() not in _GENERIC_SALUTATIONS:
+                        extracted["candidate_name"] = _build_field("candidate_name", name, line)
+                        break
+
+        if "company_name" not in extracted:
+            for line in segments:
+                m = _COMPANY_PROSE_RE.search(line.text)
+                if m:
+                    extracted["company_name"] = _build_field("company_name", m.group(1), line)
+                    break
+            if "company_name" not in extracted:
+                for line in segments[:6]:
+                    if (
+                        not _ALL_HEADER_LABEL_RE.match(line.text)
+                        and _COMPANY_SUFFIX_RE.search(line.text)
+                        and len(line.text) <= 100
+                    ):
+                        extracted["company_name"] = _build_field(
+                            "company_name", line.text, line
+                        )
+                        break
+
+        if "job_role" not in extracted:
+            for line in segments:
+                m = _ROLE_PROSE_RE.search(line.text)
+                if m:
+                    extracted["job_role"] = _build_field("job_role", m.group(1), line)
+                    break
+
+        if "ctc" not in extracted:
+            for line in segments:
+                m = _CTC_PROSE_RE.search(line.text)
+                if m:
+                    field = _build_field("ctc", m.group(1), line)
+                    if field.normalized_value is not None:
+                        extracted["ctc"] = field
+                        break
+
+        if "joining_date" not in extracted:
+            for line in segments:
+                m = _JOINING_PROSE_RE.search(line.text)
+                if m:
+                    field = _build_field("joining_date", m.group(1), line)
+                    if field.normalized_value is not None:
+                        extracted["joining_date"] = field
+                        break
