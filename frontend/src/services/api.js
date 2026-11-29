@@ -1,7 +1,7 @@
 // API service layer - talks to the Flask backend under /api/v1.
 // Requests are proxied by Vite ('/api' -> http://127.0.0.1:5000).
 
-const BASE = '/api/v1';
+const BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 const TOKEN_KEY = 'offertrust_token';
 
 function getStoredToken() {
