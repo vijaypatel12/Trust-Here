@@ -8,15 +8,13 @@ is never auto-classified as fraud; signals only flag; and ``Verified`` requires
 authorised confirmation plus an administrator decision, with audit logging.
 """
 
-import io
 import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.extensions import db
 from app.models.audit import AuditLog
 from app.models.fraud import BlacklistRecord
-from app.models.identity import Company, HRProfile, User
 from app.models.offers import Offer, OfferVerification
 from app.models.verification import (
     IssuerConfirmation,
@@ -24,15 +22,23 @@ from app.models.verification import (
     VerificationSignal,
 )
 from app.modules.verification import engine, service
+from tests.helpers import (
+    PDF_BYTES,
+    activate_member,
+    bearer,
+    confirm_issuance,
+    decide_verification,
+    register_admin,
+    register_candidate,
+    register_member,
+    upload_offer_ok,
+)
 
 CAND = "candidate@example.com"
 OTHER = "other@example.com"
 HR = "hr@acme.com"
 HR_EVIL = "hr@evil.test"
-ADMIN = "admin@example.com"
-PW = "StrongPassw0rd!"
 
-PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
 PDF_OTHER = b"%PDF-1.7\n2 0 obj\n<<alt>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
 
 ACME = ("Acme Corporation", "acme.com")
@@ -42,114 +48,12 @@ EVIL = ("Evil Corp", "evil.test")
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def bearer(token):
-    return {"Authorization": f"Bearer {token}"}
-
-
-def register_candidate(client, email=CAND):
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": "candidate",
-            "display_name": "Test Candidate",
-        },
-    )
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def register_member(client, email, role, company):
-    legal_name, domain = company
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": role,
-            "display_name": "Company Rep",
-            "company_legal_name": legal_name,
-            "company_domain": domain,
-        },
-    )
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def set_role(email, role):
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.role = role
-    db.session.commit()
-
-
-def activate_member(email):
-    """Approve the member's company, activate the membership and the account."""
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.status = "active"
-    profile = user.hr_profile
-    profile.status = "active"
-    profile.company.status = "approved"
-    db.session.commit()
-    return profile.company
-
-
-def upload(
-    client,
-    token,
-    *,
-    content=PDF_BYTES,
-    role_title="Analyst",
-    company="Acme Corporation",
-    candidate="Jane Doe",
-    issued_on="2026-11-01",
-):
-    data = {
-        "file": (io.BytesIO(content), "offer.pdf", "application/pdf"),
-        "role_title": role_title,
-    }
-    if issued_on is not None:
-        data["issued_on"] = issued_on
-    if company is not None:
-        data["declared_company_name"] = company
-    if candidate is not None:
-        data["declared_candidate_name"] = candidate
-    return client.post(
-        "/api/v1/offers",
-        data=data,
-        headers=bearer(token),
-        content_type="multipart/form-data",
-    )
-
-
-def upload_ok(client, token, **kwargs):
-    resp = upload(client, token, **kwargs)
-    assert resp.status_code == 202, resp.get_json()
-    return resp.get_json()["data"]
-
-
 def latest_signal(offer_id):
     return db.session.execute(
         db.select(VerificationSignal)
         .where(VerificationSignal.offer_id == offer_id)
         .order_by(VerificationSignal.created_at.desc(), VerificationSignal.id.desc())
     ).scalars().first()
-
-
-def decide(client, token, offer_id, **body):
-    return client.post(
-        f"/api/v1/verification/offers/{offer_id}/decision",
-        headers=bearer(token),
-        json=body,
-    )
-
-
-def confirm(client, token, offer_id, **body):
-    return client.post(
-        f"/api/v1/offers/{offer_id}/issuer-confirmation",
-        headers=bearer(token),
-        json=body,
-    )
 
 
 def verified_status(offer_id):
@@ -160,8 +64,8 @@ def verified_status(offer_id):
 # 1. Exact duplicate detection (SHA-256)
 # --------------------------------------------------------------------------- #
 def test_upload_records_signals_for_the_review_queue(client):
-    token = register_candidate(client)
-    offer = upload_ok(client, token)
+    token = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, token)
 
     assert offer["source"] == "candidate_upload"
     assert offer["declared_company_name"] == "Acme Corporation"
@@ -174,9 +78,9 @@ def test_upload_records_signals_for_the_review_queue(client):
 
 
 def test_identical_files_are_detected_as_exact_duplicates(client):
-    token = register_candidate(client)
-    first = upload_ok(client, token)
-    second = upload_ok(client, token)
+    token = register_candidate(client, CAND)
+    first = upload_offer_ok(client, token)
+    second = upload_offer_ok(client, token)
 
     signal = latest_signal(second["id"])
     assert engine.REASON_EXACT_DUPLICATE in signal.reasons
@@ -187,9 +91,9 @@ def test_identical_files_are_detected_as_exact_duplicates(client):
 
 def test_exact_duplicate_across_parties_flags_conflicting_records(client):
     owner = register_candidate(client, CAND)
-    first = upload_ok(client, owner, candidate="Jane Doe")
+    first = upload_offer_ok(client, owner, candidate="Jane Doe")
     other = register_candidate(client, OTHER)
-    second = upload_ok(client, other, candidate="John Roe")
+    second = upload_offer_ok(client, other, candidate="John Roe")
 
     signal = latest_signal(second["id"])
     assert engine.REASON_EXACT_DUPLICATE in signal.reasons
@@ -205,9 +109,9 @@ def duplicate_check(client, token, offer_id):
 
 
 def test_duplicate_check_reports_exact_duplicate(client):
-    token = register_candidate(client)
-    upload_ok(client, token)
-    second = upload_ok(client, token)
+    token = register_candidate(client, CAND)
+    upload_offer_ok(client, token)
+    second = upload_offer_ok(client, token)
 
     resp = duplicate_check(client, token, second["id"])
     assert resp.status_code == 200, resp.get_json()
@@ -220,8 +124,8 @@ def test_duplicate_check_reports_exact_duplicate(client):
 
 
 def test_duplicate_check_reports_no_duplicate(client):
-    token = register_candidate(client)
-    first = upload_ok(client, token, content=PDF_BYTES)
+    token = register_candidate(client, CAND)
+    first = upload_offer_ok(client, token, content=PDF_BYTES)
 
     resp = duplicate_check(client, token, first["id"])
     assert resp.status_code == 200, resp.get_json()
@@ -234,7 +138,7 @@ def test_duplicate_check_reports_no_duplicate(client):
 def test_duplicate_check_requires_ownership(client):
     owner = register_candidate(client, CAND)
     intruder = register_candidate(client, OTHER)
-    offer = upload_ok(client, owner)
+    offer = upload_offer_ok(client, owner)
 
     # A non-owner gets 404, never 403: the offer's existence stays hidden.
     resp = duplicate_check(client, intruder, offer["id"])
@@ -243,9 +147,9 @@ def test_duplicate_check_requires_ownership(client):
 
 
 def test_duplicate_check_never_blacklists(client):
-    token = register_candidate(client)
-    upload_ok(client, token)
-    second = upload_ok(client, token)
+    token = register_candidate(client, CAND)
+    upload_offer_ok(client, token)
+    second = upload_offer_ok(client, token)
 
     assert duplicate_check(client, token, second["id"]).status_code == 200
 
@@ -260,9 +164,9 @@ def test_duplicate_check_never_blacklists(client):
 # 2. Metadata-based duplicate detection
 # --------------------------------------------------------------------------- #
 def test_similar_template_is_near_duplicate_never_auto_fraud(client):
-    token = register_candidate(client)
-    first = upload_ok(client, token, content=PDF_BYTES)
-    second = upload_ok(client, token, content=PDF_OTHER)
+    token = register_candidate(client, CAND)
+    first = upload_offer_ok(client, token, content=PDF_BYTES)
+    second = upload_offer_ok(client, token, content=PDF_OTHER)
 
     signal = latest_signal(second["id"])
     assert engine.REASON_NEAR_DUPLICATE in signal.reasons
@@ -276,9 +180,9 @@ def test_similar_template_is_near_duplicate_never_auto_fraud(client):
 
 
 def test_different_company_is_not_a_metadata_duplicate(client):
-    token = register_candidate(client)
-    upload_ok(client, token, company="Acme Corporation")
-    second = upload_ok(client, token, company="Globex Inc", content=PDF_OTHER)
+    token = register_candidate(client, CAND)
+    upload_offer_ok(client, token, company="Acme Corporation")
+    second = upload_offer_ok(client, token, company="Globex Inc", content=PDF_OTHER)
 
     signal = latest_signal(second["id"])
     assert engine.REASON_NEAR_DUPLICATE not in signal.reasons
@@ -288,8 +192,8 @@ def test_different_company_is_not_a_metadata_duplicate(client):
 # 3. Suspicious document detection
 # --------------------------------------------------------------------------- #
 def test_missing_identifiers_and_incomplete_extraction_are_flagged(client):
-    token = register_candidate(client)
-    offer = upload_ok(client, token, company=None, issued_on=None, candidate=None)
+    token = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, token, company=None, issued_on=None, candidate=None)
 
     signal = latest_signal(offer["id"])
     assert engine.REASON_MISSING_IDENTIFIER in signal.suspicious_flags
@@ -297,9 +201,9 @@ def test_missing_identifiers_and_incomplete_extraction_are_flagged(client):
 
 
 def test_compensation_mismatch_between_identical_files_is_flagged(client):
-    token = register_candidate(client)
-    first = upload_ok(client, token)
-    second = upload_ok(client, token)
+    token = register_candidate(client, CAND)
+    first = upload_offer_ok(client, token)
+    second = upload_offer_ok(client, token)
 
     one = db.session.get(Offer, first["id"])
     one.base_amount = 100000
@@ -314,16 +218,15 @@ def test_compensation_mismatch_between_identical_files_is_flagged(client):
 
 
 def test_unexpected_document_modification_is_detected_and_blocks_verify(client, app):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
+    admin = register_admin(client)
 
     stored = db.session.get(Offer, offer["id"])
     path = Path(app.config["DOCUMENT_STORAGE_ROOT"]) / stored.storage_key
     path.write_bytes(b"%PDF-1.7\ntampered\n%%EOF\n")
 
-    resp = decide(client, admin, offer["id"], decision="verify", note="looks fine")
+    resp = decide_verification(client, admin, offer["id"], decision="verify", note="looks fine")
     assert resp.status_code == 409
     err = resp.get_json()["error"]
     assert err["code"] == "verify_preconditions_failed"
@@ -336,12 +239,11 @@ def test_unexpected_document_modification_is_detected_and_blocks_verify(client, 
 # 4. Verification workflow: decisions and states
 # --------------------------------------------------------------------------- #
 def test_verify_is_blocked_until_issuer_confirms(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
+    admin = register_admin(client)
 
-    resp = decide(client, admin, offer["id"], decision="verify", note="unique hash")
+    resp = decide_verification(client, admin, offer["id"], decision="verify", note="unique hash")
     assert resp.status_code == 409
     err = resp.get_json()["error"]
     assert err["code"] == "verify_preconditions_failed"
@@ -350,19 +252,20 @@ def test_verify_is_blocked_until_issuer_confirms(client):
 
 
 def test_issuer_confirmation_then_admin_verify_reaches_verified(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    admin = register_admin(client)
 
-    confirmed = confirm(client, hr, offer["id"], result="confirmed", note="we sent this")
+    confirmed = confirm_issuance(client, hr, offer["id"], result="confirmed", note="we sent this")
     assert confirmed.status_code == 200, confirmed.get_json()
     assert confirmed.get_json()["data"]["issuer_confirmed"] is True
     assert db.session.execute(db.select(IssuerConfirmation)).scalars().all()
 
-    resp = decide(client, admin, offer["id"], decision="verify", note="issuer confirmed")
+    resp = decide_verification(
+        client, admin, offer["id"], decision="verify", note="issuer confirmed"
+    )
     assert resp.status_code == 200, resp.get_json()
     assert resp.get_json()["data"]["status"] == "Verified"
 
@@ -377,31 +280,29 @@ def test_issuer_confirmation_then_admin_verify_reaches_verified(client):
 
 
 def test_reject_requires_a_written_reason(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
+    admin = register_admin(client)
 
-    assert decide(client, admin, offer["id"], decision="reject").status_code == 422
+    assert decide_verification(client, admin, offer["id"], decision="reject").status_code == 422
 
-    resp = decide(client, admin, offer["id"], decision="reject", note="forged letter")
+    resp = decide_verification(client, admin, offer["id"], decision="reject", note="forged letter")
     assert resp.status_code == 200
     assert resp.get_json()["data"]["status"] == "Rejected"
     assert verified_status(offer["id"]) == "Rejected"
 
 
 def test_mark_duplicate_requires_canonical_and_stays_pending(client):
-    cand = register_candidate(client)
-    first = upload_ok(client, cand, content=PDF_BYTES)
-    second = upload_ok(client, cand, content=PDF_OTHER)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    first = upload_offer_ok(client, cand, content=PDF_BYTES)
+    second = upload_offer_ok(client, cand, content=PDF_OTHER)
+    admin = register_admin(client)
 
-    missing = decide(client, admin, second["id"], decision="mark_duplicate")
+    missing = decide_verification(client, admin, second["id"], decision="mark_duplicate")
     assert missing.status_code == 422
     assert "canonical_offer_id" in missing.get_json()["error"]["details"]
 
-    resp = decide(
+    resp = decide_verification(
         client,
         admin,
         second["id"],
@@ -417,32 +318,30 @@ def test_mark_duplicate_requires_canonical_and_stays_pending(client):
 
 
 def test_await_issuer_keeps_the_offer_pending(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
+    admin = register_admin(client)
 
-    resp = decide(client, admin, offer["id"], decision="await_issuer")
+    resp = decide_verification(client, admin, offer["id"], decision="await_issuer")
     assert resp.status_code == 200
     assert resp.get_json()["data"]["status"] == "Pending Verification"
 
 
 def test_near_duplicate_needs_a_written_reason_before_verify(client):
-    cand = register_candidate(client)
-    upload_ok(client, cand, content=PDF_BYTES)
-    second = upload_ok(client, cand, content=PDF_OTHER)
+    cand = register_candidate(client, CAND)
+    upload_offer_ok(client, cand, content=PDF_BYTES)
+    second = upload_offer_ok(client, cand, content=PDF_OTHER)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    admin = register_admin(client)
 
-    confirm(client, hr, second["id"], result="confirmed", note="we sent this")
+    confirm_issuance(client, hr, second["id"], result="confirmed", note="we sent this")
 
-    blocked = decide(client, admin, second["id"], decision="verify")
+    blocked = decide_verification(client, admin, second["id"], decision="verify")
     assert blocked.status_code == 409
     assert "near_duplicate_unreviewed" in blocked.get_json()["error"]["details"]["missing"]
 
-    allowed = decide(
+    allowed = decide_verification(
         client, admin, second["id"], decision="verify", note="reviewed: new template"
     )
     assert allowed.status_code == 200
@@ -450,10 +349,10 @@ def test_near_duplicate_needs_a_written_reason_before_verify(client):
 
 
 def test_expired_offer_is_reached_by_the_sweep(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
     stored = db.session.get(Offer, offer["id"])
-    stored.created_at = datetime.now(timezone.utc) - timedelta(days=10)
+    stored.created_at = datetime.now(UTC) - timedelta(days=10)
     db.session.commit()
 
     assert service.expire_stale_offers(older_than_days=0) == 1
@@ -461,14 +360,13 @@ def test_expired_offer_is_reached_by_the_sweep(client):
 
 
 def test_expire_offer_does_not_touch_verified_offers(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
-    confirm(client, hr, offer["id"], result="confirmed", note="ok")
-    decide(client, admin, offer["id"], decision="verify", note="ok")
+    admin = register_admin(client)
+    confirm_issuance(client, hr, offer["id"], result="confirmed", note="ok")
+    decide_verification(client, admin, offer["id"], decision="verify", note="ok")
 
     assert service.expire_offer(db.session.get(Offer, offer["id"])) is False
     assert verified_status(offer["id"]) == "Verified"
@@ -478,59 +376,58 @@ def test_expire_offer_does_not_touch_verified_offers(client):
 # 5. Company / HR verification
 # --------------------------------------------------------------------------- #
 def test_issuer_confirmation_requires_the_matching_company(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand, company="Acme Corporation")
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand, company="Acme Corporation")
     intruder = register_member(client, HR_EVIL, "company_admin", EVIL)
     activate_member(HR_EVIL)
 
-    resp = confirm(client, intruder, offer["id"], result="confirmed", note="ours")
+    resp = confirm_issuance(client, intruder, offer["id"], result="confirmed", note="ours")
     assert resp.status_code == 404
     assert db.session.execute(db.select(IssuerConfirmation)).scalars().all() == []
 
 
 def test_issuer_denial_without_note_is_rejected(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
 
-    assert confirm(client, hr, offer["id"], result="denied").status_code == 422
+    assert confirm_issuance(client, hr, offer["id"], result="denied").status_code == 422
 
 
 def test_issuer_denial_rejects_a_pending_offer(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
 
-    resp = confirm(client, hr, offer["id"], result="denied", note="not our offer")
+    resp = confirm_issuance(client, hr, offer["id"], result="denied", note="not our offer")
     assert resp.status_code == 200
     assert resp.get_json()["data"]["verification_status"] == "Rejected"
 
 
 def test_issuer_denial_cannot_override_an_admin_verification(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    admin = register_admin(client)
 
-    confirm(client, hr, offer["id"], result="confirmed", note="ours")
-    decide(client, admin, offer["id"], decision="verify", note="confirmed")
+    confirm_issuance(client, hr, offer["id"], result="confirmed", note="ours")
+    decide_verification(client, admin, offer["id"], decision="verify", note="confirmed")
 
-    resp = confirm(client, hr, offer["id"], result="denied", note="changed our mind")
+    resp = confirm_issuance(client, hr, offer["id"], result="denied", note="changed our mind")
     assert resp.status_code == 200
     assert resp.get_json()["data"]["verification_status"] == "Verified"
 
 
 def test_issuer_confirmation_is_audited(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
 
-    confirm(client, hr, offer["id"], result="confirmed", note="ours")
+    confirm_issuance(client, hr, offer["id"], result="confirmed", note="ours")
     row = db.session.execute(
         db.select(AuditLog).where(AuditLog.action == "offer.issuer_confirmation")
     ).scalars().one()
@@ -542,8 +439,8 @@ def test_issuer_confirmation_is_audited(client):
 # API access + redaction
 # --------------------------------------------------------------------------- #
 def test_owner_sees_signal_summary_without_other_offers(client):
-    token = register_candidate(client)
-    offer = upload_ok(client, token)
+    token = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, token)
 
     resp = client.get(f"/api/v1/verification/offers/{offer['id']}", headers=bearer(token))
     assert resp.status_code == 200
@@ -556,11 +453,10 @@ def test_owner_sees_signal_summary_without_other_offers(client):
 
 
 def test_admin_sees_match_lists(client):
-    cand = register_candidate(client)
-    upload_ok(client, cand)
-    second = upload_ok(client, cand, content=PDF_OTHER)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    upload_offer_ok(client, cand)
+    second = upload_offer_ok(client, cand, content=PDF_OTHER)
+    admin = register_admin(client)
 
     resp = client.get(f"/api/v1/verification/offers/{second['id']}", headers=bearer(admin))
     assert resp.status_code == 200
@@ -571,7 +467,7 @@ def test_admin_sees_match_lists(client):
 
 def test_verification_detail_hidden_from_strangers(client):
     owner = register_candidate(client, CAND)
-    offer = upload_ok(client, owner)
+    offer = upload_offer_ok(client, owner)
     intruder = register_candidate(client, OTHER)
 
     resp = client.get(
@@ -581,10 +477,9 @@ def test_verification_detail_hidden_from_strangers(client):
 
 
 def test_review_queue_is_admin_only_and_counts(client):
-    cand = register_candidate(client)
-    upload_ok(client, cand, company=None, issued_on=None, candidate=None)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    upload_offer_ok(client, cand, company=None, issued_on=None, candidate=None)
+    admin = register_admin(client)
 
     assert client.get("/api/v1/verification/queue", headers=bearer(cand)).status_code == 403
 
@@ -597,21 +492,21 @@ def test_review_queue_is_admin_only_and_counts(client):
 
 
 def test_decision_requires_admin_and_is_audited(client):
-    cand = register_candidate(client)
-    offer = upload_ok(client, cand)
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
+    cand = register_candidate(client, CAND)
+    offer = upload_offer_ok(client, cand)
+    admin = register_admin(client)
 
-    assert decide(client, cand, offer["id"], decision="reject", note="x").status_code == 403
+    as_candidate = decide_verification(client, cand, offer["id"], decision="reject", note="x")
+    assert as_candidate.status_code == 403
 
-    decide(client, admin, offer["id"], decision="reject", note="forged")
+    decide_verification(client, admin, offer["id"], decision="reject", note="forged")
     row = db.session.execute(
         db.select(AuditLog).where(AuditLog.action == "verification.decision")
     ).scalars().one()
     assert row.outcome == "allow"
 
-    second = upload_ok(client, cand, content=PDF_OTHER)
-    denied = decide(client, admin, second["id"], decision="verify", note="x")
+    second = upload_offer_ok(client, cand, content=PDF_OTHER)
+    denied = decide_verification(client, admin, second["id"], decision="verify", note="x")
     assert denied.status_code == 409
     rows = db.session.execute(
         db.select(AuditLog).where(AuditLog.action == "verification.decision")

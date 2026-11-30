@@ -13,12 +13,15 @@ Every failure raises :class:`APIError` with a stable ``code`` and a ``details``
 object naming the offending field.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 from flask import current_app, request
+from werkzeug.datastructures import FileStorage, ImmutableMultiDict
 
 from app.errors import APIError
+from app.modules._validation import invalid, reject_unknown
 
 # The only multipart/form fields accepted on upload. The trusted ``company_id``,
 # salary, status, hashes and identifiers are never read from the client. The
@@ -39,50 +42,32 @@ DECLARED_NAME_MAX_LENGTH = 200
 OWNER_SETTABLE_STATUSES = ("Accepted", "Declined", "Withdrawn")
 
 
-def _invalid(field: str, message: str) -> APIError:
-    return APIError("validation_error", message, 422, {field: message})
-
-
-def json_body() -> dict:
-    if not request.is_json:
-        raise APIError("bad_request", "Request body must be JSON.", 400)
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        raise APIError("bad_request", "Request body must be a JSON object.", 400)
-    return data
-
-
-def validate_upload_form():
+def validate_upload_form() -> ImmutableMultiDict[str, str]:
     """Reject any form field the server is not prepared to trust."""
-    unknown = set(request.form) - UPLOAD_FORM_FIELDS
-    if unknown:
-        raise APIError(
-            "validation_error",
-            "Unsupported fields in request.",
-            422,
-            {field: "not accepted" for field in sorted(unknown)},
-        )
+    reject_unknown(request.form, UPLOAD_FORM_FIELDS)
     return request.form
 
 
-def uploaded_file():
+def uploaded_file() -> FileStorage:
+    """Return the uploaded ``file`` part or raise a 422 when it is missing or unnamed."""
     file_storage = request.files.get("file")
     if file_storage is None or not (file_storage.filename or "").strip():
-        raise _invalid("file", "An offer letter file is required.")
+        raise invalid("file", "An offer letter file is required.")
     return file_storage
 
 
-def validate_file_type(file_storage):
+def validate_file_type(file_storage: FileStorage) -> tuple[str, str]:
     """Check the *declared* filename extension and MIME type.
 
     These are client-supplied, so they are only the first gate; the caller still
-    sniffs the magic bytes while streaming the upload.
+    sniffs the magic bytes while streaming the upload. Returns the path-free
+    filename and the normalised declared content type.
     """
     safe_name = Path(file_storage.filename or "").name
     if not safe_name or safe_name in {".", ".."}:
-        raise _invalid("file", "A file name with an extension is required.")
+        raise invalid("file", "A file name with an extension is required.")
     if len(safe_name) > FILENAME_MAX_LENGTH:
-        raise _invalid("file", "The file name is too long.")
+        raise invalid("file", "The file name is too long.")
 
     extension = Path(safe_name).suffix.lower()
     if extension not in tuple(current_app.config["ALLOWED_UPLOAD_EXTENSIONS"]):
@@ -105,66 +90,61 @@ def validate_file_type(file_storage):
     return safe_name, content_type
 
 
-def validate_role_title(value) -> str:
+def validate_role_title(value: object) -> str:
+    """Return the required role title stripped, enforcing its length bounds."""
     if not isinstance(value, str):
-        raise _invalid("role_title", "Role title is required.")
+        raise invalid("role_title", "Role title is required.")
     cleaned = value.strip()
     if not 1 <= len(cleaned) <= ROLE_TITLE_MAX_LENGTH:
-        raise _invalid(
+        raise invalid(
             "role_title",
             f"Role title must be between 1 and {ROLE_TITLE_MAX_LENGTH} characters.",
         )
     return cleaned
 
 
-def validate_declared_name(value, field: str) -> str | None:
+def validate_declared_name(value: object, field: str) -> str | None:
     """Validate an optional claimed company or candidate name."""
     if value is None:
         return None
     if not isinstance(value, str):
-        raise _invalid(field, f"{field} must be a string.")
+        raise invalid(field, f"{field} must be a string.")
     cleaned = value.strip()
     if cleaned == "":
         return None
     if len(cleaned) > DECLARED_NAME_MAX_LENGTH:
-        raise _invalid(
+        raise invalid(
             field,
             f"{field} must be at most {DECLARED_NAME_MAX_LENGTH} characters.",
         )
     return cleaned
 
 
-def validate_issued_on(value):
+def validate_issued_on(value: object) -> date | None:
+    """Parse the optional ``YYYY-MM-DD`` issue date; absent or blank yields ``None``."""
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if not isinstance(value, str):
-        raise _invalid(
+        raise invalid(
             "issued_on", "Issued date must be a string in YYYY-MM-DD format."
         )
     try:
         return datetime.strptime(value.strip(), "%Y-%m-%d").date()
     except ValueError:
-        raise _invalid(
+        raise invalid(
             "issued_on", "Issued date must be a valid date in YYYY-MM-DD format."
         ) from None
 
 
-def validate_status_update(payload: dict) -> str:
+def validate_status_update(payload: dict[str, Any]) -> str:
     """Validate an owner status update and return the requested status."""
-    unknown = set(payload) - STATUS_UPDATE_FIELDS
-    if unknown:
-        raise APIError(
-            "validation_error",
-            "Unsupported fields in request.",
-            422,
-            {field: "not updatable" for field in sorted(unknown)},
-        )
+    reject_unknown(payload, STATUS_UPDATE_FIELDS, reason="not updatable")
     value = payload.get("status")
     if not isinstance(value, str):
-        raise _invalid("status", "A status value is required.")
+        raise invalid("status", "A status value is required.")
     cleaned = value.strip()
     if cleaned not in OWNER_SETTABLE_STATUSES:
-        raise _invalid(
+        raise invalid(
             "status",
             "Status must be one of: Accepted, Declined, Withdrawn.",
         )

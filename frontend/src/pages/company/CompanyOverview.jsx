@@ -1,4 +1,3 @@
-import { Link } from 'react-router-dom';
 import {
   FileCheck2,
   ShieldCheck,
@@ -21,10 +20,24 @@ import Card from '../../components/Card';
 import Badge from '../../components/Badge';
 import Button from '../../components/Button';
 import CompanyVerificationBanner from '../../components/company/CompanyVerificationBanner';
+import DataTable from '../../components/common/DataTable';
+import PageHeader from '../../components/common/PageHeader';
+import StatCard from '../../components/common/StatCard';
+import StatusBadge from '../../components/common/StatusBadge';
+import SummaryPanel from '../../components/common/SummaryPanel';
+import {
+  CHART_AXIS_TICK,
+  CHART_BAR_RADIUS,
+  CHART_COLORS,
+  CHART_GRID_DASH,
+  CHART_MARGIN,
+  CHART_TOOLTIP_STYLE,
+} from '../../components/common/chartTheme';
 import { useCompany } from '../../context/CompanyContext';
 import { formatDate } from '../../utils/helpers';
 
-const issuanceData = [
+/** Demo issuance trend shown until the analytics API is wired in. */
+const ISSUANCE_DATA = [
   { month: 'Jul', issued: 6, verified: 5 },
   { month: 'Aug', issued: 9, verified: 8 },
   { month: 'Sep', issued: 7, verified: 7 },
@@ -32,108 +45,105 @@ const issuanceData = [
   { month: 'Nov', issued: 15, verified: 11 },
 ];
 
-const statusBadge = {
-  Verified: 'success',
-  Pending: 'warning',
-  Rejected: 'danger',
-};
+/** Maximum claims previewed in the "Incoming Verify Requests" panel. */
+const CLAIM_PREVIEW_LIMIT = 3;
+/** Maximum rows previewed in the "Recently Issued Offers" table. */
+const RECENT_OFFERS_LIMIT = 4;
 
-export default function CompanyOverview() {
-  const { profile, offers, claims, stats } = useCompany();
+const RECENT_OFFER_COLUMNS = [
+  { label: 'Offer ID' },
+  { label: 'Candidate' },
+  { label: 'Job Role' },
+  { label: 'CTC' },
+  { label: 'Joining Date' },
+  { label: 'Status' },
+];
 
-  const pendingClaimsCount = claims.filter((c) => c.status === 'Pending').length;
-
-  const statCards = [
+/**
+ * Builds the KPI card definitions from the company's offer stats.
+ *
+ * @param {object} stats - Offer statistics from the company context.
+ * @returns {Array<{label: string, value: number, subtext: string, icon: import('react').ComponentType, tone: string}>}
+ */
+function buildStatCards(stats) {
+  return [
     {
       label: 'Total Offers Issued',
       value: stats.totalIssued,
       subtext: 'Official company registry',
       icon: FileCheck2,
-      bg: 'bg-navy-50',
-      text: 'text-navy-700',
+      tone: 'navy',
     },
     {
       label: 'Verified Offers',
       value: stats.verified,
       subtext: 'Confirmed authentic',
       icon: ShieldCheck,
-      bg: 'bg-success-50',
-      text: 'text-success-600',
+      tone: 'success',
     },
     {
       label: 'Pending Offers',
       value: stats.pending,
       subtext: 'Awaiting acceptance / check',
       icon: Clock,
-      bg: 'bg-warning-50',
-      text: 'text-warning-600',
+      tone: 'warning',
     },
     {
       label: 'Rejected Offers',
       value: stats.rejected,
       subtext: 'Declined or expired',
       icon: XCircle,
-      bg: 'bg-danger-50',
-      text: 'text-danger-600',
+      tone: 'danger',
     },
   ];
+}
+
+/**
+ * Company landing dashboard: offer KPIs, issuance chart, incoming
+ * verification claims and the most recently issued offers.
+ */
+export default function CompanyOverview() {
+  const { profile, offers, claims, stats } = useCompany();
+
+  const pendingClaimsCount = claims.filter((c) => c.status === 'Pending').length;
+  const statCards = buildStatCards(stats);
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-2xl font-bold text-navy-900">Company Overview</h1>
-            <Badge
-              color={profile.approvedByAdmin ? 'success' : 'warning'}
-              dot
-              size="sm"
-            >
-              {profile.verificationStatus}
-            </Badge>
-          </div>
-          <p className="mt-1 text-sm text-gray-500">
+      <PageHeader
+        gap="gap-4"
+        title="Company Overview"
+        badge={
+          <Badge color={profile.approvedByAdmin ? 'success' : 'warning'} dot size="sm">
+            {profile.verificationStatus}
+          </Badge>
+        }
+        description={
+          <>
             Manage official offer letters issued by <span className="font-medium text-navy-900">{profile.companyName}</span> and verify uploaded letters.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <Link to="/company/verify">
-            <Button variant="outline" icon={ShieldCheck}>
+          </>
+        }
+        actions={
+          <div className="flex items-center gap-3">
+            <Button to="/company/verify" variant="outline" icon={ShieldCheck}>
               Verify Offers ({pendingClaimsCount})
             </Button>
-          </Link>
-          <Link to="/company/issue-offer">
-            <Button variant="primary" icon={Upload}>
+            <Button to="/company/issue-offer" variant="primary" icon={Upload}>
               Issue Offer
             </Button>
-          </Link>
-        </div>
-      </div>
+          </div>
+        }
+      />
 
-      {/* Persistent Verification Status Banner */}
       <CompanyVerificationBanner profile={profile} />
 
-      {/* Stat Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {statCards.map(({ label, value, subtext, icon: Icon, bg, text }) => (
-          <Card key={label} hover>
-            <div className="flex items-start justify-between">
-              <div>
-                <p className="text-sm font-medium text-gray-500">{label}</p>
-                <p className="mt-1 text-3xl font-bold text-navy-900">{value}</p>
-              </div>
-              <div className={`rounded-xl p-2.5 ${bg}`}>
-                <Icon className={`h-5 w-5 ${text}`} />
-              </div>
-            </div>
-            <p className="mt-3 text-xs text-gray-400">{subtext}</p>
-          </Card>
+        {statCards.map((card) => (
+          <StatCard key={card.label} {...card} />
         ))}
       </div>
 
-      {/* Chart + Verification Queue Summary */}
+      {/* Chart + verification queue summary */}
       <div className="grid gap-6 lg:grid-cols-5">
         <Card className="lg:col-span-3">
           <Card.Header>
@@ -145,68 +155,45 @@ export default function CompanyOverview() {
           </Card.Header>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={issuanceData} margin={{ top: 5, right: 10, left: -20, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" />
-                <XAxis dataKey="month" tick={{ fontSize: 12 }} stroke="#9ca3af" />
-                <YAxis allowDecimals={false} tick={{ fontSize: 12 }} stroke="#9ca3af" />
-                <Tooltip
-                  contentStyle={{
-                    borderRadius: '12px',
-                    border: '1px solid #e5e7eb',
-                    boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.08)',
-                  }}
-                />
-                <Bar dataKey="issued" name="Issued" fill="#1e3a5f" radius={[6, 6, 0, 0]} />
-                <Bar dataKey="verified" name="Verified" fill="#22b8cf" radius={[6, 6, 0, 0]} />
+              <BarChart data={ISSUANCE_DATA} margin={CHART_MARGIN}>
+                <CartesianGrid strokeDasharray={CHART_GRID_DASH} stroke={CHART_COLORS.grid} />
+                <XAxis dataKey="month" tick={CHART_AXIS_TICK} stroke={CHART_COLORS.axis} />
+                <YAxis allowDecimals={false} tick={CHART_AXIS_TICK} stroke={CHART_COLORS.axis} />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                <Bar dataKey="issued" name="Issued" fill={CHART_COLORS.navy} radius={CHART_BAR_RADIUS} />
+                <Bar dataKey="verified" name="Verified" fill={CHART_COLORS.accent} radius={CHART_BAR_RADIUS} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </Card>
 
-        {/* Incoming Uploaded Offer Claims */}
-        <Card className="lg:col-span-2 flex flex-col justify-between">
-          <div>
-            <Card.Header>
-              <div>
-                <Card.Title>Incoming Verify Requests</Card.Title>
-                <Card.Description>Uploaded letters claiming your company</Card.Description>
-              </div>
-              <Badge color={pendingClaimsCount > 0 ? 'warning' : 'success'} size="sm">
-                {pendingClaimsCount} Pending
-              </Badge>
-            </Card.Header>
-
-            <div className="space-y-3">
-              {claims.slice(0, 3).map((claim) => (
-                <div
-                  key={claim.claimId}
-                  className="rounded-xl border border-gray-100 bg-gray-50/80 p-3.5"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="text-sm font-semibold text-navy-900">{claim.candidateName}</p>
-                      <p className="text-xs font-mono text-gray-500">
-                        {claim.uploadedOfferId} · {claim.jobRole}
-                      </p>
-                    </div>
-                    <Badge color={statusBadge[claim.status] || 'gray'} size="sm">
-                      {claim.status}
-                    </Badge>
-                  </div>
-                </div>
-              ))}
-            </div>
+        <SummaryPanel
+          className="lg:col-span-2"
+          title="Incoming Verify Requests"
+          description="Uploaded letters claiming your company"
+          aside={
+            <Badge color={pendingClaimsCount > 0 ? 'warning' : 'success'} size="sm">
+              {pendingClaimsCount} Pending
+            </Badge>
+          }
+          linkTo="/company/verify"
+          linkLabel="Open Offer Verifier"
+        >
+          <div className="space-y-3">
+            {claims.slice(0, CLAIM_PREVIEW_LIMIT).map((claim) => (
+              <SummaryPanel.Item
+                key={claim.claimId}
+                title={claim.candidateName}
+                subtitle={`${claim.uploadedOfferId} · ${claim.jobRole}`}
+                subtitleClassName="font-mono"
+                badge={<StatusBadge status={claim.status} dot={false} />}
+              />
+            ))}
           </div>
-
-          <Link to="/company/verify" className="mt-4 block">
-            <Button variant="secondary" className="w-full" iconRight={ArrowRight}>
-              Open Offer Verifier
-            </Button>
-          </Link>
-        </Card>
+        </SummaryPanel>
       </div>
 
-      {/* Recent Issued Offers */}
+      {/* Recent issued offers */}
       <Card padding="p-0">
         <div className="flex flex-wrap items-center justify-between gap-3 p-6 pb-4">
           <div className="flex items-center gap-2.5">
@@ -216,48 +203,30 @@ export default function CompanyOverview() {
               <Card.Description>Latest records in your official offer registry</Card.Description>
             </div>
           </div>
-          <Link to="/company/offers">
-            <Button variant="ghost" size="sm" iconRight={ArrowRight}>
-              Manage All Offers
-            </Button>
-          </Link>
+          <Button to="/company/offers" variant="ghost" size="sm" iconRight={ArrowRight}>
+            Manage All Offers
+          </Button>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-y border-gray-100 bg-gray-50 text-xs font-semibold uppercase tracking-wider text-gray-500">
-              <tr>
-                <th className="px-6 py-3">Offer ID</th>
-                <th className="px-6 py-3">Candidate</th>
-                <th className="px-6 py-3">Job Role</th>
-                <th className="px-6 py-3">CTC</th>
-                <th className="px-6 py-3">Joining Date</th>
-                <th className="px-6 py-3">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
-              {offers.slice(0, 4).map((offer) => (
-                <tr key={offer.id} className="transition-colors hover:bg-gray-50/80">
-                  <td className="px-6 py-3.5 font-mono text-xs font-semibold text-navy-700">
-                    {offer.id}
-                  </td>
-                  <td className="px-6 py-3.5">
-                    <p className="font-medium text-navy-900">{offer.candidateName}</p>
-                    <p className="text-xs text-gray-400">{offer.candidateEmail}</p>
-                  </td>
-                  <td className="px-6 py-3.5 text-gray-700">{offer.jobRole}</td>
-                  <td className="px-6 py-3.5 font-medium text-navy-900">{offer.ctc}</td>
-                  <td className="px-6 py-3.5 text-gray-500">{formatDate(offer.joiningDate)}</td>
-                  <td className="px-6 py-3.5">
-                    <Badge color={statusBadge[offer.status]} dot size="sm">
-                      {offer.status}
-                    </Badge>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <DataTable columns={RECENT_OFFER_COLUMNS} embedded>
+          {offers.slice(0, RECENT_OFFERS_LIMIT).map((offer) => (
+            <DataTable.Row key={offer.id}>
+              <td className="px-6 py-3.5 font-mono text-xs font-semibold text-navy-700">
+                {offer.id}
+              </td>
+              <td className="px-6 py-3.5">
+                <p className="font-medium text-navy-900">{offer.candidateName}</p>
+                <p className="text-xs text-gray-400">{offer.candidateEmail}</p>
+              </td>
+              <td className="px-6 py-3.5 text-gray-700">{offer.jobRole}</td>
+              <td className="px-6 py-3.5 font-medium text-navy-900">{offer.ctc}</td>
+              <td className="px-6 py-3.5 text-gray-500">{formatDate(offer.joiningDate)}</td>
+              <td className="px-6 py-3.5">
+                <StatusBadge status={offer.status} />
+              </td>
+            </DataTable.Row>
+          ))}
+        </DataTable>
       </Card>
     </div>
   );

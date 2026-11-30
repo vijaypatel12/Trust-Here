@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     CheckConstraint,
@@ -26,6 +27,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.offers import Offer
 
 TRUST_LEVELS = ("low_trust", "medium_trust", "high_trust")
 
@@ -74,4 +78,4 @@ class TrustScoreHistory(TimestampMixin, db.Model):
     )
     pipeline_version: Mapped[str] = mapped_column(String(64), nullable=False)
 
-    offer: Mapped["Offer"] = relationship()
+    offer: Mapped[Offer] = relationship()

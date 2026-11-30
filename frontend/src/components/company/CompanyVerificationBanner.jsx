@@ -2,10 +2,26 @@ import { Link } from 'react-router-dom';
 import { Clock, ShieldCheck, AlertCircle, ArrowRight } from 'lucide-react';
 import Badge from '../Badge';
 
+const VERIFIED_STATUS = 'Verified';
+const REJECTED_STATUS = 'Rejected';
+
+/**
+ * Banner summarising a company's OfferTrust verification standing. Shows a
+ * success strip for admin-approved companies, otherwise a warning with the
+ * current status and a link to the profile page. Renders nothing without a
+ * profile.
+ *
+ * @param {object} props
+ * @param {object} [props.profile] - Company profile.
+ * @param {string} props.profile.companyName - Company display name.
+ * @param {string} props.profile.verificationStatus - Current verification status label.
+ * @param {boolean} props.profile.approvedByAdmin - Whether an admin has approved the company.
+ * @param {boolean} [props.compact=false] - Hide the explanatory paragraph on unverified banners.
+ */
 export default function CompanyVerificationBanner({ profile, compact = false }) {
   if (!profile) return null;
 
-  const isVerified = profile.approvedByAdmin && profile.verificationStatus === 'Verified';
+  const isVerified = profile.approvedByAdmin && profile.verificationStatus === VERIFIED_STATUS;
 
   if (isVerified) {
     return (
@@ -24,10 +40,12 @@ export default function CompanyVerificationBanner({ profile, compact = false }) 
     );
   }
 
+  const isRejected = profile.verificationStatus === REJECTED_STATUS;
+
   return (
     <div className="flex flex-col gap-3 rounded-2xl border border-warning-200 bg-warning-50/80 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
       <div className="flex items-start gap-3">
-        {profile.verificationStatus === 'Rejected' ? (
+        {isRejected ? (
           <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-danger-600" />
         ) : (
           <Clock className="mt-0.5 h-5 w-5 shrink-0 text-warning-600" />
@@ -37,11 +55,7 @@ export default function CompanyVerificationBanner({ profile, compact = false }) 
             <span className="text-sm font-semibold text-navy-900">
               Company Verification Status:
             </span>
-            <Badge
-              color={profile.verificationStatus === 'Rejected' ? 'danger' : 'warning'}
-              dot
-              size="sm"
-            >
+            <Badge color={isRejected ? 'danger' : 'warning'} dot size="sm">
               {profile.verificationStatus}
             </Badge>
           </div>

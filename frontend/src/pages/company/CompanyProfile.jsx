@@ -15,9 +15,64 @@ import Card from '../../components/Card';
 import Badge from '../../components/Badge';
 import Button from '../../components/Button';
 import CompanyVerificationBanner from '../../components/company/CompanyVerificationBanner';
+import DetailRow from '../../components/common/DetailRow';
+import IconCardHeader from '../../components/common/IconCardHeader';
+import PageHeader from '../../components/common/PageHeader';
+import SuccessBanner from '../../components/common/SuccessBanner';
+import TextField from '../../components/common/TextField';
+import { hasErrors, isValidEmail, isValidWebUrl } from '../../components/common/validation';
 import { useCompany } from '../../context/CompanyContext';
 import { formatDate } from '../../utils/helpers';
 
+const SAVED_MESSAGE =
+  'Company profile updated. Verification status remains governed by OfferTrust Admin review.';
+
+/**
+ * Validates the editable company profile fields.
+ *
+ * @param {{companyName: string, officialEmail: string, website: string}} form - Current form values.
+ * @returns {Record<string, string>} Error messages keyed by field; empty when valid.
+ */
+function validateProfile(form) {
+  const errors = {};
+  if (!form.companyName.trim()) errors.companyName = 'Company name is required';
+  if (!form.officialEmail.trim() || !isValidEmail(form.officialEmail)) {
+    errors.officialEmail = 'Valid official email is required';
+  }
+  if (!form.website.trim() || !isValidWebUrl(form.website)) {
+    errors.website = 'Valid website URL (https://…) is required';
+  }
+  return errors;
+}
+
+/**
+ * One row of the verification checklist with its done / pending marker.
+ *
+ * @param {object} props
+ * @param {{label: string, completed: boolean}} props.item - Checklist entry.
+ */
+function ChecklistItem({ item }) {
+  const StatusIcon = item.completed ? CheckCircle2 : Clock;
+
+  return (
+    <div className="flex items-center justify-between rounded-xl border border-gray-100 bg-white px-3.5 py-2.5 text-xs">
+      <span className="text-gray-700">{item.label}</span>
+      <span
+        className={`inline-flex items-center gap-1 font-semibold ${
+          item.completed ? 'text-success-600' : 'text-warning-600'
+        }`}
+      >
+        <StatusIcon className="h-4 w-4" />
+        {item.completed ? 'Done' : 'Pending'}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Company profile page: editable organization details alongside the
+ * admin-controlled verification status and checklist.
+ */
 export default function CompanyProfile() {
   const { profile, updateProfile } = useCompany();
 
@@ -35,28 +90,23 @@ export default function CompanyProfile() {
 
   const isVerified = profile.approvedByAdmin && profile.verificationStatus === 'Verified';
 
-  const validate = () => {
-    const errs = {};
-    if (!form.companyName.trim()) errs.companyName = 'Company name is required';
-    if (!form.officialEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.officialEmail)) {
-      errs.officialEmail = 'Valid official email is required';
-    }
-    if (!form.website.trim() || !/^https?:\/\/.+\..+/.test(form.website)) {
-      errs.website = 'Valid website URL (https://…) is required';
-    }
-    setErrors(errs);
-    return Object.keys(errs).length === 0;
+  const handleFieldChange = (field) => (e) => {
+    setForm((prev) => ({ ...prev, [field]: e.target.value }));
+    if (errors[field]) setErrors((prev) => ({ ...prev, [field]: '' }));
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setSavedMsg('');
-    if (!validate()) return;
+
+    const validationErrors = validateProfile(form);
+    setErrors(validationErrors);
+    if (hasErrors(validationErrors)) return;
 
     setSaving(true);
     try {
       await updateProfile(form);
-      setSavedMsg('Company profile updated. Verification status remains governed by OfferTrust Admin review.');
+      setSavedMsg(SAVED_MESSAGE);
     } finally {
       setSaving(false);
     }
@@ -64,144 +114,84 @@ export default function CompanyProfile() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-navy-900">Company Profile</h1>
-          <p className="mt-1 text-sm text-gray-500">
-            Manage your official organization details and track OfferTrust Admin verification status.
-          </p>
-        </div>
-
-        <Badge
-          color={isVerified ? 'success' : 'warning'}
-          dot
-          size="lg"
-        >
-          Status: {profile.verificationStatus}
-        </Badge>
-      </div>
+      <PageHeader
+        title="Company Profile"
+        description="Manage your official organization details and track OfferTrust Admin verification status."
+        actions={
+          <Badge color={isVerified ? 'success' : 'warning'} dot size="lg">
+            Status: {profile.verificationStatus}
+          </Badge>
+        }
+      />
 
       <CompanyVerificationBanner profile={profile} />
 
       <div className="grid gap-6 lg:grid-cols-12">
-        {/* Editable Profile Form */}
+        {/* Editable profile form */}
         <Card className="lg:col-span-7">
-          <Card.Header>
-            <div className="flex items-center gap-2.5">
-              <div className="rounded-xl bg-navy-50 p-2 text-navy-700">
-                <Building2 className="h-5 w-5" />
-              </div>
-              <div>
-                <Card.Title>Organization Details</Card.Title>
-                <Card.Description>Official identity submitted for verification</Card.Description>
-              </div>
-            </div>
-          </Card.Header>
+          <IconCardHeader
+            icon={Building2}
+            title="Organization Details"
+            description="Official identity submitted for verification"
+          />
 
-          {savedMsg && (
-            <div className="mb-4 flex items-center gap-2 rounded-xl border border-success-200 bg-success-50 p-3 text-xs font-medium text-success-600">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              {savedMsg}
-            </div>
-          )}
+          <SuccessBanner size="sm" className="mb-4">
+            {savedMsg}
+          </SuccessBanner>
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-gray-700">Company Name</label>
-              <div className="relative">
-                <Building2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                <input
-                  type="text"
-                  value={form.companyName}
-                  onChange={(e) => {
-                    setForm((p) => ({ ...p, companyName: e.target.value }));
-                    if (errors.companyName) setErrors((p) => ({ ...p, companyName: '' }));
-                  }}
-                  className="w-full rounded-xl border border-gray-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
-                />
-              </div>
-              {errors.companyName && (
-                <p className="mt-1 text-xs text-danger-500">{errors.companyName}</p>
-              )}
-            </div>
+            <TextField
+              label="Company Name"
+              icon={Building2}
+              type="text"
+              value={form.companyName}
+              onChange={handleFieldChange('companyName')}
+              error={errors.companyName}
+            />
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-gray-700">Official Email</label>
-                <div className="relative">
-                  <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    type="email"
-                    value={form.officialEmail}
-                    onChange={(e) => {
-                      setForm((p) => ({ ...p, officialEmail: e.target.value }));
-                      if (errors.officialEmail) setErrors((p) => ({ ...p, officialEmail: '' }));
-                    }}
-                    className="w-full rounded-xl border border-gray-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
-                  />
-                </div>
-                {errors.officialEmail && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.officialEmail}</p>
-                )}
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-gray-700">Website</label>
-                <div className="relative">
-                  <Globe className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    type="url"
-                    value={form.website}
-                    onChange={(e) => {
-                      setForm((p) => ({ ...p, website: e.target.value }));
-                      if (errors.website) setErrors((p) => ({ ...p, website: '' }));
-                    }}
-                    className="w-full rounded-xl border border-gray-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
-                  />
-                </div>
-                {errors.website && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.website}</p>
-                )}
-              </div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-gray-700">Industry</label>
-                <input
-                  type="text"
-                  value={form.industry}
-                  onChange={(e) => setForm((p) => ({ ...p, industry: e.target.value }))}
-                  className="w-full rounded-xl border border-gray-300 px-3.5 py-2.5 text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 flex items-center gap-1 text-xs font-medium text-gray-700">
-                  <MapPin className="h-3.5 w-3.5 text-gray-400" />
-                  Headquarters
-                </label>
-                <input
-                  type="text"
-                  value={form.headquarters}
-                  onChange={(e) => setForm((p) => ({ ...p, headquarters: e.target.value }))}
-                  className="w-full rounded-xl border border-gray-300 px-3.5 py-2.5 text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 flex items-center gap-1 text-xs font-medium text-gray-700">
-                <FileText className="h-3.5 w-3.5 text-gray-400" />
-                Registration / CIN Number
-              </label>
-              <input
-                type="text"
-                value={form.registrationNumber}
-                onChange={(e) => setForm((p) => ({ ...p, registrationNumber: e.target.value }))}
-                className="w-full rounded-xl border border-gray-300 px-3.5 py-2.5 font-mono text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
+              <TextField
+                label="Official Email"
+                icon={Mail}
+                type="email"
+                value={form.officialEmail}
+                onChange={handleFieldChange('officialEmail')}
+                error={errors.officialEmail}
+              />
+              <TextField
+                label="Website"
+                icon={Globe}
+                type="url"
+                value={form.website}
+                onChange={handleFieldChange('website')}
+                error={errors.website}
               />
             </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <TextField
+                label="Industry"
+                type="text"
+                value={form.industry}
+                onChange={handleFieldChange('industry')}
+              />
+              <TextField
+                label="Headquarters"
+                labelIcon={MapPin}
+                type="text"
+                value={form.headquarters}
+                onChange={handleFieldChange('headquarters')}
+              />
+            </div>
+
+            <TextField
+              label="Registration / CIN Number"
+              labelIcon={FileText}
+              type="text"
+              className="font-mono"
+              value={form.registrationNumber}
+              onChange={handleFieldChange('registrationNumber')}
+            />
 
             <div className="flex justify-end pt-2">
               <Button
@@ -216,7 +206,7 @@ export default function CompanyProfile() {
           </form>
         </Card>
 
-        {/* Verification Status & Checklist */}
+        {/* Verification status & checklist */}
         <Card className="lg:col-span-5 flex flex-col justify-between">
           <div>
             <Card.Header>
@@ -230,24 +220,22 @@ export default function CompanyProfile() {
             </Card.Header>
 
             <div className="rounded-xl border border-gray-100 bg-gray-50 p-4 text-xs space-y-2">
-              <div className="flex justify-between">
-                <span className="text-gray-500">Company ID</span>
+              <DetailRow label="Company ID">
                 <span className="font-mono font-semibold text-navy-900">{profile.id}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-gray-500">Verified Domain</span>
+              </DetailRow>
+              <DetailRow label="Verified Domain">
                 <span className="font-medium text-navy-900">{profile.domain}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-gray-500">Submitted On</span>
+              </DetailRow>
+              <DetailRow label="Submitted On">
                 <span className="text-navy-900">{formatDate(profile.submittedAt)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-gray-500">Admin Approval</span>
-                <span className={isVerified ? 'font-semibold text-success-600' : 'font-semibold text-warning-600'}>
+              </DetailRow>
+              <DetailRow label="Admin Approval">
+                <span
+                  className={`font-semibold ${isVerified ? 'text-success-600' : 'text-warning-600'}`}
+                >
                   {isVerified ? 'Approved' : 'Pending Review'}
                 </span>
-              </div>
+              </DetailRow>
             </div>
 
             <div className="mt-5 space-y-2.5">
@@ -255,23 +243,7 @@ export default function CompanyProfile() {
                 Verification Checklist
               </p>
               {profile.checklist.map((item) => (
-                <div
-                  key={item.label}
-                  className="flex items-center justify-between rounded-xl border border-gray-100 bg-white px-3.5 py-2.5 text-xs"
-                >
-                  <span className="text-gray-700">{item.label}</span>
-                  {item.completed ? (
-                    <span className="inline-flex items-center gap-1 font-semibold text-success-600">
-                      <CheckCircle2 className="h-4 w-4" />
-                      Done
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 font-semibold text-warning-600">
-                      <Clock className="h-4 w-4" />
-                      Pending
-                    </span>
-                  )}
-                </div>
+                <ChecklistItem key={item.label} item={item} />
               ))}
             </div>
           </div>

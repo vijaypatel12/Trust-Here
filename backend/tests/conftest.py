@@ -6,6 +6,10 @@ factory builds a testing configuration that points at an isolated database.
 A single application context is opened for the whole session. Tests and the
 cleanup fixture reuse that context's session instead of nesting their own
 contexts, which would leak an open transaction and deadlock ``TRUNCATE``.
+
+The PostgreSQL test database is only touched once a test asks for the ``app``
+(or ``client``) fixture, so pure unit tests collect and run without a database.
+Shared request/record helpers live in ``tests/helpers.py``.
 """
 
 import os
@@ -25,10 +29,10 @@ DEFAULT_URL = "postgresql+psycopg://offertrust:change-me@localhost:5432/offertru
 DEV_URL = os.environ.get("DATABASE_URL", DEFAULT_URL).strip()
 TEST_DB_NAME = os.environ.get("TEST_DB_NAME", "offertrust_test")
 
-REFRESH_COOKIE_PATH = "/api/v1/auth"
 
 
 def _swap_database(url: str, name: str) -> str:
+    """Return ``url`` pointing at database ``name`` on the same server."""
     base, _, _ = url.rpartition("/")
     return f"{base}/{name}"
 
@@ -46,6 +50,7 @@ os.environ["DOCUMENT_STORAGE_ROOT"] = str(TEST_STORAGE_ROOT)
 
 
 def _ensure_test_database() -> None:
+    """Create the isolated test database if it does not exist yet."""
     import psycopg
 
     with psycopg.connect(_LIBPQ_ADMIN_DSN, autocommit=True) as conn:
@@ -56,11 +61,9 @@ def _ensure_test_database() -> None:
             conn.execute(f'CREATE DATABASE "{TEST_DB_NAME}"')
 
 
-_ensure_test_database()
-
-
 @pytest.fixture(scope="session")
 def app():
+    """Build the testing application once and keep its app context open."""
     import shutil
 
     from flask import jsonify
@@ -70,6 +73,7 @@ def app():
     from app.extensions import db
     from app.security import require_auth, require_roles
 
+    _ensure_test_database()
     shutil.rmtree(TEST_STORAGE_ROOT, ignore_errors=True)
 
     application = create_app("testing")
@@ -95,12 +99,22 @@ def app():
 
 @pytest.fixture()
 def client(app):
+    """Return a fresh test client (and cookie jar) for each test."""
     return app.test_client()
 
 
 @pytest.fixture(autouse=True)
-def _db(app):
-    """Reuse the session app context; reset rows between tests."""
+def _db(request):
+    """Reuse the session app context; reset rows between tests.
+
+    Tests that never ask for ``app``/``client`` are pure unit tests: they get no
+    database at all, so they stay runnable without a PostgreSQL server.
+    """
+    if "app" not in request.fixturenames:
+        yield
+        return
+    request.getfixturevalue("app")
+
     from app.extensions import db
 
     db.session.rollback()

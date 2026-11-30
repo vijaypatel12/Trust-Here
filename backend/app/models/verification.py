@@ -16,6 +16,7 @@ appends to. A database trigger keeps all three tables here append-only.
 """
 
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -23,6 +24,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.identity import Company, User
+    from app.models.offers import Offer
 
 DECISION_VALUES = ("verify", "reject", "mark_duplicate", "await_issuer")
 DECISION_ACTOR_KINDS = ("rules", "administrator")

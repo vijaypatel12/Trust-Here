@@ -23,13 +23,14 @@ from __future__ import annotations
 import hashlib
 import io
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from typing import Any
 
 import qrcode
 from flask import current_app, has_request_context, request
 
 from app.extensions import db
-from app.models.identity import Company
+from app.models.identity import Company, User
 from app.models.offers import Offer, OfferVerification
 from app.models.qr import (
     SCAN_RESULTS,
@@ -40,11 +41,11 @@ from app.models.qr import (
     OfferQRToken,
     QRScanLog,
 )
+from app.modules._time import utc_now
 from app.modules.qr import config as qr_config
 from app.modules.trust_score import service as trust_score_service
 from app.modules.verification import engine as verification_engine
 from app.modules.verification import service as verification_service
-from app.security.tokens import hash_token
 
 __all__ = [
     "SCAN_RESULTS",
@@ -69,20 +70,18 @@ __all__ = [
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def _config_int(key: str, default: int) -> int:
-    value = current_app.config.get(key, default)
-    return int(value)
+    """Return an integer app-config value, falling back to the module default."""
+    return int(current_app.config.get(key, default))
 
 
 def frontend_url() -> str:
+    """Return the configured frontend base URL without a trailing slash."""
     return str(current_app.config["FRONTEND_URL"]).rstrip("/")
 
 
 def client_ip() -> str | None:
+    """Return the scanning client's address, or ``None`` outside a request."""
     if not has_request_context():
         return None
     forwarded = request.headers.get("X-Forwarded-For")
@@ -101,12 +100,12 @@ def client_ip_hash(ip: str | None = None) -> str | None:
         or current_app.config.get("SECRET_KEY")
         or ""
     )
-    return hashlib.sha256(f"{salt}:{address}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{salt}:{address}".encode()).hexdigest()
 
 
 def token_status(row: OfferQRToken, *, now: datetime | None = None) -> str:
-    """The token's current state: ``active``, ``revoked`` or ``expired``."""
-    moment = now or _now()
+    """Return the token's current state: ``active``, ``revoked`` or ``expired``."""
+    moment = now or utc_now()
     if row.revoked_at is not None:
         return TOKEN_STATUS_REVOKED
     if row.expires_at is not None and row.expires_at <= moment:
@@ -118,10 +117,11 @@ def token_status(row: OfferQRToken, *, now: datetime | None = None) -> str:
 # Token lifecycle
 # --------------------------------------------------------------------------- #
 def _new_token() -> str:
+    """Generate an unguessable URL-safe token of the configured size."""
     return secrets.token_urlsafe(_config_int("QR_TOKEN_BYTES", qr_config.TOKEN_BYTES))
 
 
-def generate_token(offer: Offer, *, actor=None) -> OfferQRToken:
+def generate_token(offer: Offer, *, actor: User | None = None) -> OfferQRToken:
     """Mint a fresh verification token for ``offer`` and store it.
 
     Any still-active token for the offer is revoked first, so exactly one QR
@@ -130,7 +130,7 @@ def generate_token(offer: Offer, *, actor=None) -> OfferQRToken:
     _revoke_active_tokens(offer, actor=actor, commit=False)
 
     ttl_days = _config_int("QR_TOKEN_TTL_DAYS", qr_config.TOKEN_TTL_DAYS)
-    expires_at = _now() + timedelta(days=ttl_days) if ttl_days > 0 else None
+    expires_at = utc_now() + timedelta(days=ttl_days) if ttl_days > 0 else None
     row = OfferQRToken(
         offer_id=offer.id,
         token=_new_token(),
@@ -143,7 +143,7 @@ def generate_token(offer: Offer, *, actor=None) -> OfferQRToken:
 
 
 def active_token(offer: Offer) -> OfferQRToken | None:
-    """The offer's current usable token, or ``None`` when there is none."""
+    """Return the offer's current usable token, or ``None`` when there is none."""
     rows = (
         db.session.execute(
             db.select(OfferQRToken)
@@ -158,14 +158,17 @@ def active_token(offer: Offer) -> OfferQRToken | None:
         .scalars()
         .all()
     )
-    moment = _now()
+    moment = utc_now()
     for row in rows:
         if row.expires_at is None or row.expires_at > moment:
             return row
     return None
 
 
-def _revoke_active_tokens(offer: Offer, *, actor=None, commit: bool = True) -> int:
+def _revoke_active_tokens(
+    offer: Offer, *, actor: User | None = None, commit: bool = True
+) -> int:
+    """Revoke every unrevoked token of the offer and return how many there were."""
     count = 0
     for row in (
         db.session.execute(
@@ -177,7 +180,7 @@ def _revoke_active_tokens(offer: Offer, *, actor=None, commit: bool = True) -> i
         .scalars()
         .all()
     ):
-        row.revoked_at = _now()
+        row.revoked_at = utc_now()
         row.revoked_by_user_id = getattr(actor, "id", None)
         count += 1
     if commit:
@@ -185,10 +188,10 @@ def _revoke_active_tokens(offer: Offer, *, actor=None, commit: bool = True) -> i
     return count
 
 
-def revoke_token(row: OfferQRToken, *, actor=None) -> OfferQRToken:
+def revoke_token(row: OfferQRToken, *, actor: User | None = None) -> OfferQRToken:
     """Revoke a single token so its QR stops verifying."""
     if row.revoked_at is None:
-        row.revoked_at = _now()
+        row.revoked_at = utc_now()
         row.revoked_by_user_id = getattr(actor, "id", None)
         db.session.commit()
     return row
@@ -207,7 +210,7 @@ def resolve(raw_token: str) -> OfferQRToken | None:
 # QR rendering
 # --------------------------------------------------------------------------- #
 def verify_url(raw_token: str) -> str:
-    """The only thing encoded in the QR: the public verify URL."""
+    """Return the public verify URL, the only thing encoded in the QR."""
     return f"{frontend_url()}/verify/{raw_token}"
 
 
@@ -252,8 +255,8 @@ def log_scan(
 # --------------------------------------------------------------------------- #
 # Serialization
 # --------------------------------------------------------------------------- #
-def serialize_token(row: OfferQRToken, *, include_token: bool = True) -> dict:
-    """Owner/admin view of a token. The raw token and URL are included here."""
+def serialize_token(row: OfferQRToken, *, include_token: bool = True) -> dict[str, Any]:
+    """Serialize a token for its owner or an admin, including the raw token and URL."""
     data = {
         "offer_id": str(row.offer_id),
         "token_status": token_status(row),
@@ -268,7 +271,7 @@ def serialize_token(row: OfferQRToken, *, include_token: bool = True) -> dict:
 
 
 def _verified_at(offer: Offer) -> datetime | None:
-    """When the offer last reached the ``Verified`` state, or ``None``."""
+    """Return when the offer last reached the ``Verified`` state, or ``None``."""
     return db.session.execute(
         db.select(OfferVerification.created_at)
         .where(
@@ -283,15 +286,15 @@ def _verified_at(offer: Offer) -> datetime | None:
 
 
 def _trust_score_level(offer: Offer) -> str:
-    """The offer's stored trust-score level, computed read-only if absent."""
+    """Return the offer's stored trust-score level, computed read-only if absent."""
     row = trust_score_service.latest_trust_score(offer)
     if row is not None:
         return row.level
     return trust_score_service.compute_trust_score(offer)["level"]
 
 
-def public_payload(offer: Offer) -> dict:
-    """The limited, non-sensitive payload shown on the public verify page.
+def public_payload(offer: Offer) -> dict[str, Any]:
+    """Return the limited, non-sensitive payload shown on the public verify page.
 
     Deliberately excludes CTC, candidate personal details and document paths.
     """
@@ -312,8 +315,8 @@ def public_payload(offer: Offer) -> dict:
     }
 
 
-def safe_payload(message: str | None = None) -> dict:
-    """The uniform, non-disclosing payload for an unusable token."""
+def safe_payload(message: str | None = None) -> dict[str, Any]:
+    """Return the uniform, non-disclosing payload for an unusable token."""
     return {
         "verified": False,
         "token_status": TOKEN_STATUS_INVALID,

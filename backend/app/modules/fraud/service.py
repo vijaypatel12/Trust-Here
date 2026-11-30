@@ -13,10 +13,7 @@ Key governance invariants enforced here:
 
 from __future__ import annotations
 
-import hashlib
-import tempfile
 import uuid
-from datetime import datetime, timezone
 from typing import Any, BinaryIO
 
 from flask import current_app
@@ -34,12 +31,11 @@ from app.models.fraud import (
 )
 from app.models.identity import Company, User
 from app.models.offers import Offer
+from app.modules._time import iso, utc_now
+from app.modules._uploads import UploadErrors, buffer_upload
 from app.security.rbac import ADMIN_ROLE
 from app.storage import get_document_store
 
-_CHUNK_SIZE = 256 * 1024
-_SPOOL_MAX_BYTES = 1024 * 1024
-_MAGIC_HEADER_READ_BYTES = 16
 _HASH_PREFIX_LENGTH = 12
 _MIN_BLACKLIST_EVIDENCE_COUNT = 1
 _DEFAULT_DASHBOARD_LIMIT = 20
@@ -66,18 +62,13 @@ _ALLOWED_REPORT_TRANSITIONS: dict[str, frozenset[str]] = {
     "dismissed": frozenset(),
 }
 
-
-def _utc_now() -> datetime:
-    """Return the current timezone-aware UTC timestamp."""
-    return datetime.now(timezone.utc)
-
-
-def _iso(val: datetime | None) -> str | None:
-    """Format an optional datetime as an ISO-8601 string."""
-    return val.isoformat() if val is not None else None
+# Final outcomes: the report is closed and its findings can no longer change.
+_FINAL_STATUSES = frozenset({"substantiated", "dismissed"})
+# Statuses from which recording a finding (re)opens the investigation.
+_REOPENABLE_STATUSES = frozenset({"submitted", "insufficient_evidence"})
 
 
-def append_investigation_event(
+def append_investigation_event(  # noqa: PLR0913 - keyword-only; mirrors the event's columns
     *,
     report: FraudReport,
     actor_user_id: uuid.UUID,
@@ -107,7 +98,7 @@ def append_investigation_event(
     return event
 
 
-def _notify_active_admins(event_type: str, title: str, body: str) -> None:
+def notify_active_admins(event_type: str, title: str, body: str) -> None:
     """Queue an in-app notification for every active administrator."""
     admin_ids = (
         db.session.execute(
@@ -207,7 +198,7 @@ def create_fraud_report(
         metadata={"target_type": target_type, "category": category},
     )
 
-    _notify_active_admins(
+    notify_active_admins(
         "fraud.reported",
         "New Fraud Report Submitted",
         f"Report {report.id} ({category}) filed against {target_type}. Pending admin triage.",
@@ -225,62 +216,48 @@ def create_fraud_report(
     return report
 
 
+def _require_report(report_id: uuid.UUID) -> FraudReport:
+    """Return the fraud report with ``report_id`` or raise a 404."""
+    report = db.session.get(FraudReport, report_id)
+    if report is None:
+        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
+    return report
+
+
 def _buffer_evidence_file(file_storage: FileStorage, ext: str) -> tuple[str, int, BinaryIO]:
-    """Stream, size-check, magic-byte-verify, and SHA-256 hash an uploaded file."""
+    """Stream, size-check, magic-byte-verify, and SHA-256 hash an uploaded file.
+
+    Returns ``(sha256_hex, byte_size, buffer)``; the caller must close the buffer.
+    """
     max_bytes = int(current_app.config["MAX_UPLOAD_BYTES"])
-    digest = hashlib.sha256()
-    size = 0
-    head = b""
-    expected_magics = _MAGIC_HEADERS[ext]
-
-    try:
-        file_storage.stream.seek(0)
-    except (AttributeError, OSError):
-        pass
-
-    buffer = tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES, mode="w+b")
-    try:
-        while True:
-            chunk = file_storage.stream.read(_CHUNK_SIZE)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > max_bytes:
-                raise APIError(
-                    "payload_too_large",
-                    f"Evidence file must not exceed {max_bytes} bytes.",
-                    _HTTP_PAYLOAD_TOO_LARGE,
-                    {"file": "file exceeds the maximum allowed size"},
-                )
-            if len(head) < _MAGIC_HEADER_READ_BYTES:
-                head += chunk[: _MAGIC_HEADER_READ_BYTES - len(head)]
-            digest.update(chunk)
-            buffer.write(chunk)
-
-        if size == 0:
-            raise APIError(
+    return buffer_upload(
+        file_storage,
+        max_bytes=max_bytes,
+        magic_prefixes=_MAGIC_HEADERS[ext],
+        errors=UploadErrors(
+            too_large=APIError(
+                "payload_too_large",
+                f"Evidence file must not exceed {max_bytes} bytes.",
+                _HTTP_PAYLOAD_TOO_LARGE,
+                {"file": "file exceeds the maximum allowed size"},
+            ),
+            empty=APIError(
                 "validation_error",
                 "The uploaded evidence file is empty.",
                 _HTTP_UNPROCESSABLE_ENTITY,
                 {"file": "file is empty"},
-            )
-
-        if not any(head.startswith(magic) for magic in expected_magics):
-            raise APIError(
+            ),
+            wrong_type=APIError(
                 "unsupported_file_type",
                 "Evidence file contents do not match the declared file type.",
                 _HTTP_UNSUPPORTED_MEDIA_TYPE,
                 {"file": "magic byte mismatch"},
-            )
-
-        buffer.seek(0)
-        return digest.hexdigest(), size, buffer
-    except Exception:
-        buffer.close()
-        raise
+            ),
+        ),
+    )
 
 
-def add_report_evidence(
+def add_report_evidence(  # noqa: PLR0913 - keyword-only; one argument per upload field
     *,
     report_id: uuid.UUID,
     actor: User,
@@ -290,10 +267,13 @@ def add_report_evidence(
     content_type: str,
     description: str | None,
 ) -> Evidence:
-    """Attach supporting evidence privately to a fraud report."""
-    report = db.session.get(FraudReport, report_id)
-    if report is None:
-        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
+    """Attach supporting evidence privately to a fraud report.
+
+    Only the reporter or an administrator may attach evidence, and only an
+    administrator may add to a closed report. The stored object is deleted
+    again if the database write fails.
+    """
+    report = _require_report(report_id)
 
     if actor.role != ADMIN_ROLE and report.reporter_id != actor.id:
         record(
@@ -306,7 +286,7 @@ def add_report_evidence(
         )
         raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
 
-    if report.status in {"substantiated", "dismissed"} and actor.role != ADMIN_ROLE:
+    if report.status in _FINAL_STATUSES and actor.role != ADMIN_ROLE:
         raise APIError(
             "invalid_state",
             "Cannot attach new evidence to a closed fraud report.",
@@ -424,7 +404,7 @@ def serialize_evidence(item: Evidence) -> dict[str, Any]:
         "sha256": item.sha256,
         "description": item.description,
         "uploaded_by": str(item.uploaded_by),
-        "created_at": _iso(item.created_at),
+        "created_at": iso(item.created_at),
     }
 
 
@@ -437,7 +417,7 @@ def _uuid_or_none(value: str) -> uuid.UUID | None:
 
 
 def _target_label(report: FraudReport) -> str:
-    """Human-readable label for the reported target (never leaks PII to non-owners)."""
+    """Return a human-readable label for the reported target."""
     if report.target_type == "offer":
         offer = db.session.get(Offer, _uuid_or_none(report.target_id))
         if offer is not None:
@@ -453,7 +433,7 @@ def _target_label(report: FraudReport) -> str:
 
 
 def serialize_report_for_reporter(report: FraudReport, *, detail: bool = False) -> dict[str, Any]:
-    """Reporter-safe DTO: never reveals private investigation notes or findings."""
+    """Serialize a report for its reporter, omitting private notes and findings."""
     coarse_status, outcome = coarse_reporter_status(report.status)
     data: dict[str, Any] = {
         "id": str(report.id),
@@ -464,8 +444,8 @@ def serialize_report_for_reporter(report: FraudReport, *, detail: bool = False) 
         "status": coarse_status,
         "outcome": outcome,
         "evidence_count": len(report.evidence_items),
-        "created_at": _iso(report.created_at),
-        "updated_at": _iso(report.updated_at),
+        "created_at": iso(report.created_at),
+        "updated_at": iso(report.updated_at),
     }
     if detail:
         data["narrative"] = report.narrative
@@ -477,7 +457,7 @@ def serialize_report_for_reporter(report: FraudReport, *, detail: bool = False) 
                     coarse_reporter_status(ev.status_to)[0] if ev.status_to else None
                 ),
                 "summary": ev.summary,
-                "created_at": _iso(ev.created_at),
+                "created_at": iso(ev.created_at),
             }
             for ev in report.investigation_events
             if not ev.is_sensitive
@@ -486,7 +466,7 @@ def serialize_report_for_reporter(report: FraudReport, *, detail: bool = False) 
 
 
 def serialize_report_for_admin(report: FraudReport, *, detail: bool = False) -> dict[str, Any]:
-    """Administrator investigation workspace serializer."""
+    """Serialize a report for the administrator investigation workspace."""
     evidence_count = len(report.evidence_items)
     blacklist_eligible = (
         report.status == "substantiated" and evidence_count >= _MIN_BLACKLIST_EVIDENCE_COUNT
@@ -505,9 +485,9 @@ def serialize_report_for_admin(report: FraudReport, *, detail: bool = False) -> 
         "assigned_to_id": str(report.assigned_to_id) if report.assigned_to_id else None,
         "investigation_finding": report.investigation_finding,
         "decided_by_id": str(report.decided_by_id) if report.decided_by_id else None,
-        "decided_at": _iso(report.decided_at),
-        "created_at": _iso(report.created_at),
-        "updated_at": _iso(report.updated_at),
+        "decided_at": iso(report.decided_at),
+        "created_at": iso(report.created_at),
+        "updated_at": iso(report.updated_at),
     }
     if detail:
         data["evidence"] = [serialize_evidence(item) for item in report.evidence_items]
@@ -523,7 +503,7 @@ def serialize_report_for_admin(report: FraudReport, *, detail: bool = False) -> 
                 "finding_details": ev.finding_details,
                 "is_sensitive": ev.is_sensitive,
                 "metadata": dict(ev.metadata_json or {}),
-                "created_at": _iso(ev.created_at),
+                "created_at": iso(ev.created_at),
             }
             for ev in report.investigation_events
         ]
@@ -534,9 +514,9 @@ def serialize_report_for_admin(report: FraudReport, *, detail: bool = False) -> 
                 "subject_ref": b.subject_ref,
                 "reason_code": b.reason_code,
                 "finding": b.finding,
-                "lifted_at": _iso(b.lifted_at),
+                "lifted_at": iso(b.lifted_at),
                 "lift_reason": b.lift_reason,
-                "created_at": _iso(b.created_at),
+                "created_at": iso(b.created_at),
             }
             for b in report.blacklist_records
         ]
@@ -557,10 +537,11 @@ def list_reports_for_reporter(reporter: User) -> list[FraudReport]:
 
 
 def get_report_with_access(report_id: uuid.UUID, actor: User) -> tuple[FraudReport, bool]:
-    """Fetch a fraud report if ``actor`` is an admin or its reporter, else raise 404."""
-    report = db.session.get(FraudReport, report_id)
-    if report is None:
-        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
+    """Fetch a fraud report if ``actor`` is an admin or its reporter, else raise 404.
+
+    Returns ``(report, is_admin)``. A probe by anyone else is audited.
+    """
+    report = _require_report(report_id)
     if actor.role == ADMIN_ROLE:
         return report, True
     if report.reporter_id == actor.id:
@@ -630,11 +611,9 @@ def record_investigation_finding(
     summary: str | None = None,
 ) -> FraudReport:
     """Move a report into ``under_review`` (if open) and record private findings."""
-    report = db.session.get(FraudReport, report_id)
-    if report is None:
-        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
+    report = _require_report(report_id)
 
-    if report.status in {"substantiated", "dismissed"}:
+    if report.status in _FINAL_STATUSES:
         raise APIError(
             "invalid_state",
             "Cannot add investigation findings to a finalized fraud report.",
@@ -642,7 +621,7 @@ def record_investigation_finding(
         )
 
     previous_status = report.status
-    if report.status in {"submitted", "insufficient_evidence"}:
+    if report.status in _REOPENABLE_STATUSES:
         report.status = "under_review"
         event_type = "investigation_started"
     else:
@@ -687,9 +666,7 @@ def decide_fraud_report(
     Approving an allegation records the decision in immutable history but NEVER
     creates a blacklist entry automatically.
     """
-    report = db.session.get(FraudReport, report_id)
-    if report is None:
-        raise APIError("not_found", "Fraud report not found.", _HTTP_NOT_FOUND)
+    report = _require_report(report_id)
 
     allowed_targets = _ALLOWED_REPORT_TRANSITIONS.get(report.status, frozenset())
     if decision not in allowed_targets:
@@ -711,7 +688,7 @@ def decide_fraud_report(
     report.status = decision
     report.investigation_finding = finding
     report.decided_by_id = admin.id
-    report.decided_at = _utc_now()
+    report.decided_at = utc_now()
     if report.assigned_to_id is None:
         report.assigned_to_id = admin.id
 

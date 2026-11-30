@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { ShieldCheck, Menu, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { getRoleHomePath } from '../../utils/roles';
+import './landing.css';
 
 const navLinks = [
   { label: 'Home', href: '#home' },
@@ -30,12 +31,23 @@ export default function LandingNavbar() {
     if (el) el.scrollIntoView({ behavior: 'smooth' });
   };
 
+  const primaryButton = `rounded-md px-5 py-2.5 text-[0.95rem] font-semibold transition-all duration-300 hover:-translate-y-0.5 ${
+    scrolled
+      ? 'bg-(--lp-ink) text-white hover:bg-(--lp-navy)'
+      : 'bg-(--lp-paper) text-(--lp-ink) hover:bg-white'
+  }`;
+  const textLink = `lp-link pb-1 text-[0.95rem] font-medium transition-colors ${
+    scrolled
+      ? 'text-(--lp-muted) hover:text-(--lp-ink)'
+      : 'text-white/80 hover:text-white'
+  }`;
+
   return (
     <header
-      className={`fixed inset-x-0 top-0 z-50 transition-all duration-300 ${
+      className={`lp fixed inset-x-0 top-0 z-50 border-b transition-all duration-300 ${
         scrolled
-          ? 'bg-white/90 shadow-md backdrop-blur-xl'
-          : 'bg-transparent'
+          ? 'border-(--lp-line) bg-(--lp-paper)/95 backdrop-blur-md'
+          : 'border-transparent bg-transparent'
       }`}
     >
       <div className="mx-auto flex h-18 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
@@ -43,36 +55,33 @@ export default function LandingNavbar() {
         <a
           href="#home"
           onClick={(e) => handleNavClick(e, '#home')}
-          className="flex items-center gap-2.5"
+          className="flex items-center gap-3"
         >
           <div
-            className={`flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
-              scrolled ? 'bg-navy-700' : 'bg-white/15'
+            className={`flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
+              scrolled ? 'bg-(--lp-ink)' : 'bg-white/10'
             }`}
           >
-            <ShieldCheck className={`h-5 w-5 ${scrolled ? 'text-white' : 'text-accent-400'}`} />
+            <ShieldCheck className="h-5 w-5 text-(--lp-gold)" strokeWidth={1.75} />
           </div>
           <span
-            className={`text-xl font-bold tracking-tight transition-colors ${
-              scrolled ? 'text-navy-900' : 'text-white'
+            className={`lp-display text-2xl font-medium transition-colors ${
+              scrolled ? 'text-(--lp-ink)' : 'text-white'
             }`}
           >
-            Offer<span className={scrolled ? 'text-navy-600' : 'text-accent-400'}>Trust</span>
+            Offer
+            <em className={scrolled ? 'text-(--lp-brass)' : 'text-(--lp-gold)'}>Trust</em>
           </span>
         </a>
 
         {/* Desktop nav */}
-        <nav className="hidden items-center gap-1 md:flex">
+        <nav className="hidden items-center gap-9 md:flex">
           {navLinks.map(({ label, href }) => (
             <a
               key={label}
               href={href}
               onClick={(e) => handleNavClick(e, href)}
-              className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors ${
-                scrolled
-                  ? 'text-gray-600 hover:bg-gray-100 hover:text-navy-900'
-                  : 'text-white/75 hover:bg-white/10 hover:text-white'
-              }`}
+              className={textLink}
             >
               {label}
             </a>
@@ -80,38 +89,17 @@ export default function LandingNavbar() {
         </nav>
 
         {/* Desktop CTA */}
-        <div className="hidden items-center gap-3 md:flex">
+        <div className="hidden items-center gap-6 md:flex">
           {isAuthenticated ? (
-            <Link
-              to={dashboardPath}
-              className={`rounded-xl px-5 py-2.5 text-sm font-semibold transition-all ${
-                scrolled
-                  ? 'bg-navy-700 text-white shadow-md hover:bg-navy-800 hover:shadow-lg'
-                  : 'bg-white text-navy-900 shadow-lg hover:bg-white/90 hover:shadow-xl'
-              }`}
-            >
+            <Link to={dashboardPath} className={primaryButton}>
               Go to Dashboard
             </Link>
           ) : (
             <>
-              <Link
-                to="/login"
-                className={`rounded-xl px-4 py-2 text-sm font-medium transition-colors ${
-                  scrolled
-                    ? 'text-navy-700 hover:bg-gray-100'
-                    : 'text-white/80 hover:text-white'
-                }`}
-              >
+              <Link to="/login" className={textLink}>
                 Login
               </Link>
-              <Link
-                to="/register"
-                className={`rounded-xl px-5 py-2.5 text-sm font-semibold transition-all ${
-                  scrolled
-                    ? 'bg-navy-700 text-white shadow-md hover:bg-navy-800 hover:shadow-lg'
-                    : 'bg-white text-navy-900 shadow-lg hover:bg-white/90 hover:shadow-xl'
-                }`}
-              >
+              <Link to="/register" className={primaryButton}>
                 Get Started
               </Link>
             </>
@@ -121,8 +109,10 @@ export default function LandingNavbar() {
         {/* Mobile hamburger */}
         <button
           onClick={() => setMobileOpen(!mobileOpen)}
-          className={`rounded-lg p-2 md:hidden ${
-            scrolled ? 'text-navy-900' : 'text-white'
+          aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
+          aria-expanded={mobileOpen}
+          className={`rounded-md p-2 md:hidden ${
+            scrolled ? 'text-(--lp-ink)' : 'text-white'
           }`}
         >
           {mobileOpen ? <X className="h-6 w-6" /> : <Menu className="h-6 w-6" />}
@@ -135,23 +125,23 @@ export default function LandingNavbar() {
           mobileOpen ? 'max-h-96' : 'max-h-0'
         }`}
       >
-        <div className="space-y-1 bg-white px-4 pb-6 pt-2 shadow-lg">
+        <div className="space-y-1 bg-(--lp-paper) px-4 pb-6 pt-2 shadow-lg">
           {navLinks.map(({ label, href }) => (
             <a
               key={label}
               href={href}
               onClick={(e) => handleNavClick(e, href)}
-              className="block rounded-lg px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-100"
+              className="block rounded-md px-4 py-2.5 text-base font-medium text-(--lp-text) hover:bg-(--lp-paper-2)"
             >
               {label}
             </a>
           ))}
-          <div className="mt-4 flex flex-col gap-2 border-t border-gray-100 pt-4">
+          <div className="mt-4 flex flex-col gap-2 border-t border-(--lp-line) pt-4">
             {isAuthenticated ? (
               <Link
                 to={dashboardPath}
                 onClick={() => setMobileOpen(false)}
-                className="rounded-xl bg-navy-700 px-4 py-2.5 text-center text-sm font-semibold text-white hover:bg-navy-800"
+                className="rounded-md bg-(--lp-ink) px-4 py-3 text-center text-base font-semibold text-white hover:bg-(--lp-navy)"
               >
                 Go to Dashboard
               </Link>
@@ -160,14 +150,14 @@ export default function LandingNavbar() {
                 <Link
                   to="/login"
                   onClick={() => setMobileOpen(false)}
-                  className="rounded-xl px-4 py-2.5 text-center text-sm font-medium text-navy-700 hover:bg-gray-100"
+                  className="rounded-md px-4 py-3 text-center text-base font-medium text-(--lp-ink) hover:bg-(--lp-paper-2)"
                 >
                   Login
                 </Link>
                 <Link
                   to="/register"
                   onClick={() => setMobileOpen(false)}
-                  className="rounded-xl bg-navy-700 px-4 py-2.5 text-center text-sm font-semibold text-white hover:bg-navy-800"
+                  className="rounded-md bg-(--lp-ink) px-4 py-3 text-center text-base font-semibold text-white hover:bg-(--lp-navy)"
                 >
                   Get Started
                 </Link>

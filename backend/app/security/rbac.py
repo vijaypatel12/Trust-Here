@@ -1,6 +1,9 @@
+"""Role-based access control: JWT identity resolution and view decorators."""
+
 import uuid
+from collections.abc import Callable, Iterable
 from functools import wraps
-from typing import Iterable
+from typing import Any
 
 from flask import g
 from flask_jwt_extended import get_jwt_identity, jwt_required
@@ -12,7 +15,7 @@ from app.models.identity import User
 ADMIN_ROLE = "administrator"
 
 
-def load_user_from_identity(identity) -> User | None:
+def load_user_from_identity(identity: Any) -> User | None:
     """Resolve the ``sub`` claim of a verified JWT back to a ``User`` row."""
     if not identity:
         raise APIError("unauthorized", "Authentication is required.", 401)
@@ -31,7 +34,9 @@ def current_user() -> User:
     return user
 
 
-def require_auth(roles: Iterable[str] | None = None, require_active: bool = True):
+def require_auth(
+    roles: Iterable[str] | None = None, require_active: bool = True
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Protect a view with a valid access token and optional role gate.
 
     Authorization is enforced here, on the server, never only in the client.
@@ -43,10 +48,10 @@ def require_auth(roles: Iterable[str] | None = None, require_active: bool = True
     """
     allowed = set(roles) if roles is not None else None
 
-    def decorator(fn):
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         @wraps(fn)
         @jwt_required()
-        def wrapper(*args, **kwargs):
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
             user = load_user_from_identity(get_jwt_identity())
             if user is None:
                 raise APIError("unauthorized", "Authentication failed.", 401)
@@ -76,6 +81,6 @@ def require_auth(roles: Iterable[str] | None = None, require_active: bool = True
     return decorator
 
 
-def require_roles(*roles: str):
-    """Convenience wrapper: active account with one of the given roles."""
+def require_roles(*roles: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Require an active account holding one of the given roles."""
     return require_auth(roles=roles, require_active=True)

@@ -2,25 +2,28 @@
 
 /* ─── OfferTrust Design Tokens ─── */
 @theme {
-  --color-navy-50: #f0f4ff;
-  --color-navy-100: #dbe4ff;
-  --color-navy-200: #bac8ff;
-  --color-navy-300: #91a7ff;
-  --color-navy-400: #748ffc;
-  --color-navy-500: #5c7cfa;
-  --color-navy-600: #4c6ef5;
+  /* One continuous navy ramp (the 50-600 steps used to be a bright indigo). */
+  --color-navy-50: #f2f5f9;
+  --color-navy-100: #e1e8f2;
+  --color-navy-200: #c6d3e6;
+  --color-navy-300: #9db3d3;
+  --color-navy-400: #6c8ab8;
+  --color-navy-500: #45689b;
+  --color-navy-600: #2f5285;
   --color-navy-700: #1e3a5f;
   --color-navy-800: #162d4a;
   --color-navy-900: #0f1f36;
   --color-navy-950: #091425;
 
-  --color-accent-50: #e3fafc;
-  --color-accent-100: #c5f6fa;
-  --color-accent-200: #99e9f2;
-  --color-accent-300: #66d9e8;
-  --color-accent-400: #3bc9db;
-  --color-accent-500: #22b8cf;
-  --color-accent-600: #15aabf;
+  /* Accent: brass / gold (replaces the earlier cyan). */
+  --color-accent-50: #faf6ec;
+  --color-accent-100: #f3ead4;
+  --color-accent-200: #e6d5ac;
+  --color-accent-300: #dcc189;
+  --color-accent-400: #cfae6c;
+  --color-accent-500: #b8944f;
+  --color-accent-600: #8a6a32;
+  --color-accent-700: #6f5427;
 
   --color-success-50: #ebfbee;
   --color-success-500: #40c057;
@@ -34,7 +37,8 @@
   --color-danger-500: #fa5252;
   --color-danger-600: #e03131;
 
-  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: 'Source Sans 3', 'Segoe UI', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: 'Newsreader', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
 
   --shadow-card: 0 1px 3px 0 rgb(0 0 0 / 0.06), 0 1px 2px -1px rgb(0 0 0 / 0.06);
   --shadow-card-hover: 0 10px 15px -3px rgb(0 0 0 / 0.08), 0 4px 6px -4px rgb(0 0 0 / 0.08);
@@ -62,6 +66,12 @@
 
   h1, h2, h3, h4, h5, h6 {
     @apply font-semibold tracking-tight text-navy-900;
+  }
+
+  /* Page, section and card titles are set in the classical display serif. */
+  h1, h2, h3 {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
   }
 }
 

@@ -17,12 +17,17 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.identity import User
+    from app.models.offers import Offer
 
 # Reported by :func:`app.modules.qr.service.token_status`.
 TOKEN_STATUS_ACTIVE = "active"
@@ -65,14 +70,14 @@ class OfferQRToken(TimestampMixin, db.Model):
         ForeignKey("users.id", ondelete="RESTRICT"),
     )
 
-    offer: Mapped["Offer"] = relationship()
-    created_by: Mapped["User | None"] = relationship(
+    offer: Mapped[Offer] = relationship()
+    created_by: Mapped[User | None] = relationship(
         foreign_keys=[created_by_user_id]
     )
-    revoked_by: Mapped["User | None"] = relationship(
+    revoked_by: Mapped[User | None] = relationship(
         foreign_keys=[revoked_by_user_id]
     )
-    scans: Mapped[list["QRScanLog"]] = relationship(back_populates="qr_token")
+    scans: Mapped[list[QRScanLog]] = relationship(back_populates="qr_token")
 
 
 class QRScanLog(TimestampMixin, db.Model):
@@ -105,5 +110,5 @@ class QRScanLog(TimestampMixin, db.Model):
     result: Mapped[str] = mapped_column(String(16), nullable=False)
     ip_hash: Mapped[str | None] = mapped_column(String(64))
 
-    qr_token: Mapped["OfferQRToken | None"] = relationship(back_populates="scans")
-    offer: Mapped["Offer | None"] = relationship()
+    qr_token: Mapped[OfferQRToken | None] = relationship(back_populates="scans")
+    offer: Mapped[Offer | None] = relationship()

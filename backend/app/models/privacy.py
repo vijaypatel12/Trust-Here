@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -11,6 +12,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.identity import User
+    from app.models.offers import Offer
 
 PRIVACY_FIELDS = ("ctc", "joining_date", "job_role", "document")
 PRIVACY_SETTING_VALUES = ("denied", "consent_required")
@@ -39,11 +44,12 @@ class CandidatePrivacySetting(TimestampMixin, db.Model):
         nullable=False,
         default=default_field_settings,
         server_default=text(
-            '\'{"ctc": "denied", "joining_date": "denied", "job_role": "denied", "document": "denied"}\'::jsonb'
+            '\'{"ctc": "denied", "joining_date": "denied", '
+            '"job_role": "denied", "document": "denied"}\'::jsonb'
         ),
     )
 
-    candidate: Mapped["User"] = relationship(foreign_keys=[candidate_user_id])
+    candidate: Mapped[User] = relationship(foreign_keys=[candidate_user_id])
 
 
 class PrivacyGrant(TimestampMixin, db.Model):
@@ -82,9 +88,9 @@ class PrivacyGrant(TimestampMixin, db.Model):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     note: Mapped[str | None] = mapped_column(Text)
 
-    candidate: Mapped["User"] = relationship(foreign_keys=[candidate_user_id])
-    hr_user: Mapped["User"] = relationship(foreign_keys=[hr_user_id])
-    offer: Mapped["Offer | None"] = relationship()
+    candidate: Mapped[User] = relationship(foreign_keys=[candidate_user_id])
+    hr_user: Mapped[User] = relationship(foreign_keys=[hr_user_id])
+    offer: Mapped[Offer | None] = relationship()
 
 
 class PrivacyAccessLog(db.Model):
@@ -127,5 +133,5 @@ class PrivacyAccessLog(db.Model):
         server_default=func.now(),
     )
 
-    candidate: Mapped["User"] = relationship(foreign_keys=[candidate_user_id])
-    accessor: Mapped["User"] = relationship(foreign_keys=[accessor_user_id])
+    candidate: Mapped[User] = relationship(foreign_keys=[candidate_user_id])
+    accessor: Mapped[User] = relationship(foreign_keys=[accessor_user_id])

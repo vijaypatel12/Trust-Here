@@ -14,19 +14,19 @@ from the client.
 """
 
 import uuid
-from datetime import date, datetime
 from typing import Any
 
-from flask import Blueprint, Response, jsonify, request, send_file
+from flask import Blueprint, Response, jsonify, send_file
 from sqlalchemy import func
 
 from app.audit import record
 from app.errors import APIError
 from app.extensions import db
 from app.models.offers import OFFER_STATUSES, Offer
+from app.modules._time import iso
+from app.modules._validation import choice_query_arg, int_query_arg, json_body
 from app.modules.offers.service import ingest_offer
 from app.modules.offers.validators import (
-    json_body,
     uploaded_file,
     validate_declared_name,
     validate_file_type,
@@ -46,22 +46,20 @@ bp = Blueprint("offers", __name__)
 DEFAULT_PAGE_LIMIT = 20
 MAX_PAGE_LIMIT = 100
 
+# Upload rejections worth an audit entry: oversized (413) or disallowed type (415).
+_AUDITED_UPLOAD_REJECTIONS = frozenset({413, 415})
+
 
 # --------------------------------------------------------------------------- #
 # Serialization
 # --------------------------------------------------------------------------- #
-def _iso(value: date | datetime | None) -> str | None:
-    """Return an ISO-8601 string for a date/datetime, or ``None``."""
-    return value.isoformat() if value is not None else None
-
-
 def _serialize(offer: Offer, *, detail: bool = False) -> dict[str, Any]:
     """Serialize an :class:`Offer` into a JSON-compatible dictionary."""
     latest = offer.verifications[-1] if offer.verifications else None
     data: dict[str, Any] = {
         "id": str(offer.id),
         "role_title": offer.role_title,
-        "issued_on": _iso(offer.issued_on),
+        "issued_on": iso(offer.issued_on),
         "status": offer.status,
         "source": offer.source,
         "declared_company_name": offer.declared_company_name,
@@ -71,15 +69,15 @@ def _serialize(offer: Offer, *, detail: bool = False) -> dict[str, Any]:
         "content_type": offer.content_type,
         "byte_size": offer.byte_size,
         "sha256": offer.sha256,
-        "created_at": _iso(offer.created_at),
-        "updated_at": _iso(offer.updated_at),
+        "created_at": iso(offer.created_at),
+        "updated_at": iso(offer.updated_at),
     }
     if detail:
         data["verification_history"] = [
             {
                 "status": entry.status,
                 "note": entry.note,
-                "created_at": _iso(entry.created_at),
+                "created_at": iso(entry.created_at),
             }
             for entry in offer.verifications
         ]
@@ -107,27 +105,6 @@ def _require_owned_offer(offer_id: uuid.UUID) -> Offer:
         # Never reveal whether an offer exists for another user.
         raise APIError("not_found", "Offer not found.", 404)
     return offer
-
-
-# --------------------------------------------------------------------------- #
-# Pagination
-# --------------------------------------------------------------------------- #
-def _int_arg(name: str, default: int) -> int:
-    """Parse a non-negative integer query parameter or return ``default``."""
-    raw = request.args.get(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        raise APIError(
-            "validation_error", f"{name} must be an integer.", 422, {name: "invalid"}
-        ) from None
-    if value < 0:
-        raise APIError(
-            "validation_error", f"{name} must not be negative.", 422, {name: "invalid"}
-        )
-    return value
 
 
 # --------------------------------------------------------------------------- #
@@ -162,7 +139,7 @@ def upload_offer() -> tuple[Response, int]:
             declared_candidate_name=declared_candidate_name,
         )
     except APIError as exc:
-        if exc.status in (413, 415):
+        if exc.status in _AUDITED_UPLOAD_REJECTIONS:
             record(
                 "offer.upload",
                 "deny",
@@ -188,16 +165,9 @@ def upload_offer() -> tuple[Response, int]:
 def list_offers() -> Response:
     """List paginated offers belonging to the authenticated candidate."""
     user = current_user()
-    status_filter = request.args.get("status")
-    if status_filter is not None and status_filter not in OFFER_STATUSES:
-        raise APIError(
-            "validation_error",
-            "Unknown status filter.",
-            422,
-            {"status": "unsupported"},
-        )
-    limit = min(_int_arg("limit", DEFAULT_PAGE_LIMIT), MAX_PAGE_LIMIT)
-    offset = _int_arg("offset", 0)
+    status_filter = choice_query_arg("status", OFFER_STATUSES, "Unknown status filter.")
+    limit = int_query_arg("limit", DEFAULT_PAGE_LIMIT, maximum=MAX_PAGE_LIMIT)
+    offset = int_query_arg("offset", 0)
 
     filters = [Offer.candidate_user_id == user.id]
     if status_filter is not None:

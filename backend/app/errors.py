@@ -24,8 +24,7 @@ def error_response(
             "details": details or {},
         }
     }
-    response = make_response(jsonify(body), status)
-    return response
+    return make_response(jsonify(body), status)
 
 
 class APIError(Exception):
@@ -38,7 +37,7 @@ class APIError(Exception):
         status: int = 400,
         details: dict[str, Any] | None = None,
     ) -> None:
-        """Initialize an APIError with a machine-readable code, message, HTTP status, and optional details."""
+        """Store the machine-readable code, message, HTTP status and optional details."""
         super().__init__(message)
         self.code = code
         self.message = message

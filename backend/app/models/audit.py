@@ -1,5 +1,8 @@
+"""Audit trail and in-app notification models."""
+
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import INET, JSONB
@@ -7,6 +10,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.identity import User
 
 
 class AuditLog(TimestampMixin, db.Model):
@@ -43,6 +49,8 @@ class AuditLog(TimestampMixin, db.Model):
 
 
 class Notification(TimestampMixin, db.Model):
+    """In-app notification addressed to a single user; ``read_at`` marks it read."""
+
     __tablename__ = "notifications"
     __table_args__ = (
         Index("ix_notifications_recipient_created", "user_id", "created_at"),

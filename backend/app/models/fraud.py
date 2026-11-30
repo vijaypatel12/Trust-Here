@@ -1,5 +1,8 @@
+"""Fraud report, evidence, investigation timeline, blacklist and appeal models."""
+
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
@@ -16,6 +19,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.identity import User
 
 FRAUD_TARGET_TYPES = ("offer", "company", "user", "document_hash")
 FRAUD_CATEGORIES = (
@@ -52,6 +58,8 @@ APPEAL_STATUSES = ("open", "accepted", "denied")
 
 
 class FraudReport(TimestampMixin, db.Model):
+    """Report of suspected fraud against an offer, company, user or document hash."""
+
     __tablename__ = "fraud_reports"
     __table_args__ = (
         CheckConstraint(
@@ -63,7 +71,8 @@ class FraudReport(TimestampMixin, db.Model):
             name="ck_fraud_reports_category",
         ),
         CheckConstraint(
-            "status IN ('submitted', 'under_review', 'substantiated', 'dismissed', 'insufficient_evidence')",
+            "status IN ('submitted', 'under_review', 'substantiated', 'dismissed', "
+            "'insufficient_evidence')",
             name="ck_fraud_reports_status",
         ),
         Index("ix_fraud_reports_status_created", "status", "created_at"),

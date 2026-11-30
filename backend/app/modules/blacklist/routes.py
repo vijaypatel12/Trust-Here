@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import uuid
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from app.errors import APIError
 from app.extensions import db
-from app.models.fraud import APPEAL_STATUSES, BLACKLIST_SUBJECT_TYPES, BlacklistAppeal, BlacklistRecord
+from app.models.fraud import (
+    APPEAL_STATUSES,
+    BLACKLIST_SUBJECT_TYPES,
+    BlacklistAppeal,
+    BlacklistRecord,
+)
+from app.modules._validation import choice_query_arg, json_body
 from app.modules.blacklist import service
 from app.modules.blacklist.validators import (
-    json_body,
     validate_appeal_decision,
     validate_create_appeal,
     validate_create_blacklist,
@@ -25,7 +30,7 @@ bp = Blueprint("blacklist", __name__)
 
 @bp.post("")
 @require_roles(ADMIN_ROLE)
-def create_blacklist():
+def create_blacklist() -> tuple[Response, int]:
     """Create an evidence-backed blacklist record from a substantiated fraud report."""
     admin = current_user()
     payload = validate_create_blacklist(json_body())
@@ -43,17 +48,12 @@ def create_blacklist():
 
 @bp.get("")
 @require_roles(ADMIN_ROLE)
-def list_blacklist():
+def list_blacklist() -> Response:
     """List blacklist records with optional active and subject-type filters."""
     active_only = (request.args.get("active_only") or "").strip().lower() == "true"
-    subject_type = request.args.get("subject_type")
-    if subject_type is not None and subject_type not in BLACKLIST_SUBJECT_TYPES:
-        raise APIError(
-            "validation_error",
-            "Unknown subject_type filter.",
-            422,
-            {"subject_type": "unsupported"},
-        )
+    subject_type = choice_query_arg(
+        "subject_type", BLACKLIST_SUBJECT_TYPES, "Unknown subject_type filter."
+    )
 
     filters = []
     if active_only:
@@ -85,7 +85,7 @@ def list_blacklist():
 
 @bp.get("/<uuid:entry_id>")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def get_blacklist_entry(entry_id: uuid.UUID):
+def get_blacklist_entry(entry_id: uuid.UUID) -> Response:
     """Read a blacklist entry if admin or an affected party."""
     user = current_user()
     entry = db.session.get(BlacklistRecord, entry_id)
@@ -98,7 +98,7 @@ def get_blacklist_entry(entry_id: uuid.UUID):
 
 @bp.post("/<uuid:entry_id>/lift")
 @require_roles(ADMIN_ROLE)
-def lift_blacklist(entry_id: uuid.UUID):
+def lift_blacklist(entry_id: uuid.UUID) -> Response:
     """Lift a blacklist entry with a documented reason (history preserved)."""
     admin = current_user()
     payload = validate_lift_blacklist(json_body())
@@ -112,7 +112,7 @@ def lift_blacklist(entry_id: uuid.UUID):
 
 @bp.post("/<uuid:entry_id>/appeals")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def file_appeal(entry_id: uuid.UUID):
+def file_appeal(entry_id: uuid.UUID) -> tuple[Response, int]:
     """File a formal appeal against an active blacklist entry."""
     user = current_user()
     payload = validate_create_appeal(json_body())
@@ -125,7 +125,7 @@ def file_appeal(entry_id: uuid.UUID):
 
 
 @bp.post("/<uuid:entry_id>/appeals/suspended")
-def file_suspended_user_appeal(entry_id: uuid.UUID):
+def file_suspended_user_appeal(entry_id: uuid.UUID) -> tuple[Response, int]:
     """Allow a suspended user to submit an appeal using verified credentials."""
     payload = validate_suspended_appeal(json_body())
     appeal = service.submit_suspended_user_appeal(
@@ -139,17 +139,10 @@ def file_suspended_user_appeal(entry_id: uuid.UUID):
 
 @bp.get("/appeals")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def list_appeals():
+def list_appeals() -> Response:
     """Administrators list all appeals; other users see only their own appeals."""
     user = current_user()
-    status_filter = request.args.get("status")
-    if status_filter is not None and status_filter not in APPEAL_STATUSES:
-        raise APIError(
-            "validation_error",
-            "Unknown appeal status filter.",
-            422,
-            {"status": "unsupported"},
-        )
+    status_filter = choice_query_arg("status", APPEAL_STATUSES, "Unknown appeal status filter.")
 
     filters = []
     if user.role != ADMIN_ROLE:
@@ -178,7 +171,7 @@ def list_appeals():
 
 @bp.post("/appeals/<uuid:appeal_id>/decision")
 @require_roles(ADMIN_ROLE)
-def decide_appeal(appeal_id: uuid.UUID):
+def decide_appeal(appeal_id: uuid.UUID) -> Response:
     """Accept or deny a blacklist appeal. Accepting lifts the blacklist entry."""
     admin = current_user()
     payload = validate_appeal_decision(json_body())

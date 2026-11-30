@@ -1,3 +1,5 @@
+"""Flask-JWT-Extended callbacks backed by the token blocklist table."""
+
 from flask_jwt_extended import JWTManager
 
 from app.extensions import db
@@ -9,6 +11,7 @@ def register_jwt_callbacks(jwt: JWTManager) -> None:
 
     @jwt.token_in_blocklist_loader
     def is_token_revoked(_header: dict, payload: dict) -> bool:
+        """Return whether the access token's ``jti`` has been blocklisted."""
         # Only access tokens can be revoked individually. Refresh tokens are
         # validated against the ``refresh_tokens`` table in the refresh route.
         if payload.get("type") != "access":

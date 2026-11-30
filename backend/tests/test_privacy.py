@@ -1,75 +1,74 @@
-"""Tests for Candidate Privacy Control: field-level grants, expiry, revocation & logs."""
+"""Tests for Candidate Privacy Control: field-level grants, expiry, revocation & logs.
+
+Offer fields are denied to HR by default and shown as ``"restricted"``. HR can
+request a grant for specific fields, the candidate approves it, and only those
+fields are unmasked. Revoking, expiring or revoke-all blocks access immediately,
+and every allowed or denied read lands in the candidate's access history.
+"""
 
 from __future__ import annotations
 
-import io
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from app.extensions import db
-from app.models.identity import User
 from app.models.privacy import PrivacyGrant
+from tests.helpers import (
+    activate_member,
+    bearer,
+    register_member,
+    register_user,
+    upload_offer_ok,
+)
 
 CAND = "cand_priv@example.com"
 HR = "hr_priv@acme.com"
-PW = "StrongPassw0rd!"
-PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
-
-
-def bearer(tok: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {tok}"}
 
 
 def register_candidate(client, email: str = CAND) -> tuple[str, str]:
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": "candidate",
-            "display_name": "Privacy Candidate",
-        },
+    """Register a candidate; return ``(access_token, user_id)``."""
+    data = register_user(
+        client, email=email, role="candidate", display_name="Privacy Candidate"
     )
-    assert resp.status_code == 201
-    data = resp.get_json()["data"]
     return data["access_token"], data["user"]["id"]
 
 
 def register_hr(client, email: str = HR) -> str:
-    resp = client.post(
-        "/api/v1/auth/register",
+    """Register an HR member of an approved company; return their access token."""
+    token = register_member(client, email, "hr", ("Acme Corp", "acme.com"), display_name="HR Rep")
+    activate_member(email)
+    return token
+
+
+def upload_offer_id(client, token: str) -> str:
+    """Upload the candidate's offer and return its id."""
+    offer = upload_offer_ok(
+        client,
+        token,
+        role_title="Backend Engineer",
+        issued_on="2026-12-01",
+        company="Acme Corp",
+        candidate="Privacy Candidate",
+    )
+    return offer["id"]
+
+
+def request_grant(client, hr_tok: str, cand_id: str, offer_id: str, fields: list[str]):
+    """Have HR request a seven-day grant for ``fields``; return the raw response."""
+    return client.post(
+        "/api/privacy/grants/request",
+        headers=bearer(hr_tok),
         json={
-            "email": email,
-            "password": PW,
-            "role": "hr",
-            "display_name": "HR Rep",
-            "company_legal_name": "Acme Corp",
-            "company_domain": "acme.com",
+            "candidate_user_id": cand_id,
+            "offer_id": offer_id,
+            "allowed_fields": fields,
+            "expires_at": (datetime.now(UTC) + timedelta(days=7)).isoformat(),
         },
     )
-    assert resp.status_code == 201
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.status = "active"
-    user.hr_profile.status = "active"
-    user.hr_profile.company.status = "approved"
-    db.session.commit()
-    return resp.get_json()["data"]["access_token"]
 
 
-def upload_offer(client, token: str) -> str:
-    resp = client.post(
-        "/api/v1/offers",
-        data={
-            "file": (io.BytesIO(PDF_BYTES), "offer.pdf", "application/pdf"),
-            "role_title": "Backend Engineer",
-            "issued_on": "2026-12-01",
-            "declared_company_name": "Acme Corp",
-            "declared_candidate_name": "Privacy Candidate",
-        },
-        headers=bearer(token),
-        content_type="multipart/form-data",
-    )
-    assert resp.status_code == 202
-    return resp.get_json()["data"]["id"]
+def view_offer(client, token: str, offer_id: str):
+    """Read the privacy-filtered view of an offer; return the raw response."""
+    return client.get(f"/api/privacy/offers/{offer_id}", headers=bearer(token))
 
 
 def test_default_privacy_settings_are_denied_and_hr_cannot_modify(client):
@@ -109,10 +108,10 @@ def test_default_privacy_settings_are_denied_and_hr_cannot_modify(client):
 def test_field_specific_grant_masking_and_access_history(client):
     cand_tok, cand_id = register_candidate(client)
     hr_tok = register_hr(client)
-    offer_id = upload_offer(client, cand_tok)
+    offer_id = upload_offer_id(client, cand_tok)
 
     # Default: HR sees all protected fields masked as "restricted", and denied attempts are logged
-    denied_read = client.get(f"/api/privacy/offers/{offer_id}", headers=bearer(hr_tok))
+    denied_read = view_offer(client, hr_tok, offer_id)
     assert denied_read.status_code == 200
     body = denied_read.get_json()["data"]
     assert body["ctc"] == "restricted"
@@ -121,16 +120,7 @@ def test_field_specific_grant_masking_and_access_history(client):
     assert body["document"] == "restricted"
 
     # HR requests permission for ONLY job_role and joining_date
-    req = client.post(
-        "/api/privacy/grants/request",
-        headers=bearer(hr_tok),
-        json={
-            "candidate_user_id": cand_id,
-            "offer_id": offer_id,
-            "allowed_fields": ["job_role", "joining_date"],
-            "expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
-        },
-    )
+    req = request_grant(client, hr_tok, cand_id, offer_id, ["job_role", "joining_date"])
     assert req.status_code == 201
     grant_id = req.get_json()["data"]["id"]
 
@@ -140,14 +130,15 @@ def test_field_specific_grant_masking_and_access_history(client):
     assert app_resp.get_json()["data"]["status"] == "granted"
 
     # HR now sees ONLY job_role and joining_date; ctc and document remain restricted
-    partial = client.get(f"/api/privacy/offers/{offer_id}", headers=bearer(hr_tok)).get_json()["data"]
+    partial = view_offer(client, hr_tok, offer_id).get_json()["data"]
     assert partial["job_role"] == "Backend Engineer"
     assert partial["joining_date"] == "2026-12-01"
     assert partial["ctc"] == "restricted"
     assert partial["document"] == "restricted"
 
     # Candidate checks access history: both allowed and denied attempts are logged
-    hist = client.get("/api/privacy/access-history", headers=bearer(cand_tok)).get_json()["data"]["history"]
+    hist_resp = client.get("/api/privacy/access-history", headers=bearer(cand_tok))
+    hist = hist_resp.get_json()["data"]["history"]
     assert len(hist) == 8
     assert any(item["field"] == "job_role" and item["result"] == "allowed" for item in hist)
     assert any(item["field"] == "ctc" and item["result"] == "denied" for item in hist)
@@ -156,18 +147,9 @@ def test_field_specific_grant_masking_and_access_history(client):
 def test_expiry_revoke_and_revoke_all_block_access_immediately(client):
     cand_tok, cand_id = register_candidate(client)
     hr_tok = register_hr(client)
-    offer_id = upload_offer(client, cand_tok)
+    offer_id = upload_offer_id(client, cand_tok)
 
-    req = client.post(
-        "/api/privacy/grants/request",
-        headers=bearer(hr_tok),
-        json={
-            "candidate_user_id": cand_id,
-            "offer_id": offer_id,
-            "allowed_fields": ["job_role"],
-            "expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
-        },
-    )
+    req = request_grant(client, hr_tok, cand_id, offer_id, ["job_role"])
     grant_id = req.get_json()["data"]["id"]
     client.post(f"/api/privacy/grants/{grant_id}/approve", headers=bearer(cand_tok))
 
@@ -175,45 +157,27 @@ def test_expiry_revoke_and_revoke_all_block_access_immediately(client):
     rev = client.post(f"/api/privacy/grants/{grant_id}/revoke", headers=bearer(cand_tok))
     assert rev.status_code == 200
     assert rev.get_json()["data"]["status"] == "revoked"
-    after_rev = client.get(f"/api/privacy/offers/{offer_id}", headers=bearer(hr_tok)).get_json()["data"]
+    after_rev = view_offer(client, hr_tok, offer_id).get_json()["data"]
     assert after_rev["job_role"] == "restricted"
 
     # Expired grant -> blocks immediately
-    req2 = client.post(
-        "/api/privacy/grants/request",
-        headers=bearer(hr_tok),
-        json={
-            "candidate_user_id": cand_id,
-            "offer_id": offer_id,
-            "allowed_fields": ["job_role"],
-            "expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
-        },
-    )
+    req2 = request_grant(client, hr_tok, cand_id, offer_id, ["job_role"])
     g2_id = req2.get_json()["data"]["id"]
     client.post(f"/api/privacy/grants/{g2_id}/approve", headers=bearer(cand_tok))
     g2 = db.session.get(PrivacyGrant, g2_id)
-    g2.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    g2.expires_at = datetime.now(UTC) - timedelta(minutes=1)
     db.session.commit()
 
-    after_exp = client.get(f"/api/privacy/offers/{offer_id}", headers=bearer(hr_tok)).get_json()["data"]
+    after_exp = view_offer(client, hr_tok, offer_id).get_json()["data"]
     assert after_exp["job_role"] == "restricted"
 
     # Revoke-all revokes remaining active/requested grants
-    req3 = client.post(
-        "/api/privacy/grants/request",
-        headers=bearer(hr_tok),
-        json={
-            "candidate_user_id": cand_id,
-            "offer_id": offer_id,
-            "allowed_fields": ["document"],
-            "expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
-        },
-    )
+    req3 = request_grant(client, hr_tok, cand_id, offer_id, ["document"])
     g3_id = req3.get_json()["data"]["id"]
     client.post(f"/api/privacy/grants/{g3_id}/approve", headers=bearer(cand_tok))
 
     rev_all = client.post("/api/privacy/revoke-all", headers=bearer(cand_tok))
     assert rev_all.status_code == 200
     assert rev_all.get_json()["data"]["revoked_count"] >= 1
-    after_all = client.get(f"/api/privacy/offers/{offer_id}", headers=bearer(hr_tok)).get_json()["data"]
+    after_all = view_offer(client, hr_tok, offer_id).get_json()["data"]
     assert after_all["document"] == "restricted"

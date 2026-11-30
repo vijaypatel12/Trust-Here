@@ -1,15 +1,20 @@
-// Offer Verification & Fraud Reporting service — frontend mock contracts ready for Python Flask APIs.
-// IMPORTANT:
-// - Never simulate real AI verification on the client.
-// - Never display fake, tampered, or unverified documents as genuinely Verified.
-// - Respect candidate compensation privacy at all times.
+/**
+ * @module services/verification
+ * @description Shared offer-verification and fraud-reporting vocabulary, the
+ * client-side document fingerprint helper, and reference inspection records.
+ *
+ * IMPORTANT:
+ * - Never simulate real AI verification on the client.
+ * - Never display fake, tampered, or unverified documents as genuinely Verified.
+ * - Respect candidate compensation privacy at all times.
+ */
 
-// import api from './api';
+const SHA256_ALGORITHM = 'SHA-256';
 
-const delay = (ms = 300) => new Promise((resolve) => setTimeout(resolve, ms));
-
-export const VERIFICATION_STATUSES = ['Verified', 'Pending', 'Rejected', 'Expired'];
-
+/**
+ * Fraud report categories a reporter can choose from.
+ * @type {string[]}
+ */
 export const FRAUD_REPORT_TYPES = [
   'Fake Offer Letter',
   'Duplicate / Cloned Document',
@@ -19,6 +24,10 @@ export const FRAUD_REPORT_TYPES = [
   'Unauthorized Recruiter',
 ];
 
+/**
+ * Lifecycle states of a fraud investigation, in workflow order.
+ * @type {string[]}
+ */
 export const INVESTIGATION_STATUSES = [
   'Submitted',
   'Under Investigation',
@@ -27,28 +36,32 @@ export const INVESTIGATION_STATUSES = [
 ];
 
 /**
- * Compute real client-side SHA-256 digest using Web Crypto API.
- * Used as the document fingerprint sent to the Python Flask duplicate-detection endpoint.
+ * Compute a real client-side SHA-256 digest of a file using the Web Crypto API.
+ * The digest is the document fingerprint used for duplicate detection.
+ * @param {File|Blob|null|undefined} file - File selected by the user.
+ * @returns {Promise<string>} Lowercase hex digest; an empty string when no file is
+ *   given; or a metadata-based placeholder when Web Crypto is unavailable or fails.
  */
 export async function computeFileSha256(file) {
   if (!file) return '';
   try {
     if (window.crypto?.subtle && typeof file.arrayBuffer === 'function') {
       const buffer = await file.arrayBuffer();
-      const hashBuffer = await window.crypto.subtle.digest('SHA-256', buffer);
+      const hashBuffer = await window.crypto.subtle.digest(SHA256_ALGORITHM, buffer);
       const bytes = Array.from(new Uint8Array(hashBuffer));
       return bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
     }
   } catch {
-    // Fallback below if browser context lacks Web Crypto subtle API
+    // Web Crypto is unavailable (e.g. insecure context); use the placeholder below.
   }
   return `client-meta-${file.name.length}-${file.size}-pending-server-hash`;
 }
 
 /**
- * Curated verification & duplicate detection inspection records (from Flask backend contract).
- * Note: Only authentic issuer-confirmed records carry status 'Verified'.
- * Rejected/fake documents stay strictly 'Rejected'.
+ * Curated verification and duplicate-detection inspection records.
+ * Only authentic issuer-confirmed records carry status `'Verified'`;
+ * rejected or fake documents stay strictly `'Rejected'`.
+ * @type {Array<Object>}
  */
 export const VERIFICATION_SAMPLE_RECORDS = [
   {
@@ -140,77 +153,3 @@ export const VERIFICATION_SAMPLE_RECORDS = [
     },
   },
 ];
-
-/* ── API-ready functions for Python Flask Backend ── */
-
-/**
- * Submit uploaded PDF metadata + SHA-256 hash to Flask verification endpoint.
- * Note: Frontend never marks newly uploaded unverified documents as Verified.
- */
-export async function submitOfferVerificationApi(payload) {
-  await delay(300);
-  // ── Real Flask call ──
-  // const formData = new FormData();
-  // formData.append('file', payload.file);
-  // formData.append('metadata', JSON.stringify(payload.metadata));
-  // return api.post('/offers/verify', formData);
-
-  const hash = payload.documentHash || 'pending-sha256-hash';
-  return {
-    id: payload.offerId,
-    candidateName: payload.candidateName,
-    companyName: payload.companyName,
-    jobRole: payload.jobRole,
-    ctc: payload.ctc,
-    offerId: payload.offerId,
-    issueDate: payload.issueDate,
-    expiryDate: payload.expiryDate || null,
-    status: 'Pending',
-    statusReason:
-      'Document queued for Python Flask signature validation and company registry matching.',
-    duplicateDetection: {
-      documentHash: hash,
-      matchStatus: 'Pending Backend Scan',
-      matchingDocumentRef: null,
-      suspiciousIndicators: [],
-    },
-  };
-}
-
-/**
- * Query duplicate detection result by Offer ID or SHA-256 hash.
- */
-export async function fetchDuplicateCheckApi(offerId) {
-  await delay(200);
-  // return api.get(`/offers/${offerId}/duplicate-check`);
-  const found = VERIFICATION_SAMPLE_RECORDS.find((r) => r.offerId === offerId);
-  return (
-    found?.duplicateDetection || {
-      documentHash: 'Pending Flask API hash lookup',
-      matchStatus: 'Pending Backend Scan',
-      matchingDocumentRef: null,
-      suspiciousIndicators: [],
-    }
-  );
-}
-
-/**
- * Submit fraud report with supporting evidence metadata / FormData to Flask.
- */
-export async function submitFraudReportApi(payload) {
-  await delay(300);
-  // ── Real Flask call ──
-  // const formData = new FormData();
-  // formData.append('reportType', payload.reportType);
-  // formData.append('companyName', payload.companyName);
-  // formData.append('description', payload.description);
-  // payload.evidenceFiles?.forEach((f) => formData.append('evidence', f.file));
-  // return api.post('/fraud-reports', formData);
-
-  return {
-    ...payload,
-    id: `FR-${Math.floor(420 + Math.random() * 550)}`,
-    submittedAt: new Date().toISOString().slice(0, 10),
-    status: 'Submitted',
-  };
-}

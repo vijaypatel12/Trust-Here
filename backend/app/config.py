@@ -16,6 +16,8 @@ load_dotenv(BACKEND_DIR / ".env", override=False)
 
 REQUIRED_SETTINGS = ("DATABASE_URL", "JWT_SECRET_KEY")
 BYTES_PER_MIB = 1024 * 1024
+DEFAULT_MAX_UPLOAD_MB = 10
+MAX_UPLOAD_MB_CEILING = 50
 
 
 def _require(name: str) -> str:
@@ -68,9 +70,9 @@ def _storage_root() -> str:
 
 def _max_upload_bytes() -> int:
     """Compute the maximum allowed upload size in bytes from ``MAX_UPLOAD_MB``."""
-    megabytes = _positive_int("MAX_UPLOAD_MB", 10)
-    if megabytes > 50:
-        raise RuntimeError("MAX_UPLOAD_MB must not exceed 50.")
+    megabytes = _positive_int("MAX_UPLOAD_MB", DEFAULT_MAX_UPLOAD_MB)
+    if megabytes > MAX_UPLOAD_MB_CEILING:
+        raise RuntimeError(f"MAX_UPLOAD_MB must not exceed {MAX_UPLOAD_MB_CEILING}.")
     return megabytes * BYTES_PER_MIB
 
 

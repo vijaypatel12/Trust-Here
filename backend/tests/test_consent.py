@@ -6,26 +6,32 @@ one purpose, expired or revoked consent blocks access, only the subject decides,
 and every compensation read is audited. Unauthorised access is tested directly.
 """
 
-import io
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+
+import pytest
 
 from app.extensions import db
 from app.models.audit import AuditLog, Notification
 from app.models.consent import ConsentRequest
-from app.models.identity import User
 from app.models.offers import Offer
 from app.modules.consent import service
+from tests.helpers import (
+    activate_member,
+    bearer,
+    confirm_issuance,
+    decide_verification,
+    register_admin,
+    register_candidate,
+    register_member,
+    upload_offer_ok,
+    user_by_email,
+)
 
 CAND = "candidate@example.com"
 OTHER = "other@example.com"
 HR = "hr@acme.com"
 HR_EVIL = "hr@evil.test"
-ADMIN = "admin@example.com"
-PW = "StrongPassw0rd!"
-
-PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
-
 ACME = ("Acme Corporation", "acme.com")
 EVIL = ("Evil Corp", "evil.test")
 
@@ -37,79 +43,8 @@ CONFIRM = "offer_confirmation"
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def bearer(token):
-    return {"Authorization": f"Bearer {token}"}
-
-
 def future(days: int = 30) -> str:
-    return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
-
-
-def register_candidate(client, email=CAND):
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": "candidate",
-            "display_name": "Test Candidate",
-        },
-    )
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def register_member(client, email, role, company):
-    legal_name, domain = company
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": role,
-            "display_name": "Company Rep",
-            "company_legal_name": legal_name,
-            "company_domain": domain,
-        },
-    )
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def set_role(email, role):
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.role = role
-    db.session.commit()
-
-
-def activate_member(email):
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.status = "active"
-    user.hr_profile.status = "active"
-    user.hr_profile.company.status = "approved"
-    db.session.commit()
-    return user.hr_profile.company
-
-
-def user_by_email(email) -> User:
-    return db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-
-
-def upload_ok(client, token, *, company="Acme Corporation"):
-    resp = client.post(
-        "/api/v1/offers",
-        data={
-            "file": (io.BytesIO(PDF_BYTES), "offer.pdf", "application/pdf"),
-            "role_title": "Analyst",
-            "issued_on": "2026-11-01",
-            "declared_company_name": company,
-            "declared_candidate_name": "Jane Doe",
-        },
-        headers=bearer(token),
-        content_type="multipart/form-data",
-    )
-    assert resp.status_code == 202, resp.get_json()
-    return resp.get_json()["data"]
+    return (datetime.now(UTC) + timedelta(days=days)).isoformat()
 
 
 def set_pay(
@@ -130,6 +65,11 @@ def set_pay(
     db.session.commit()
 
 
+def upload_ok(client, token, *, company=ACME[0]):
+    """Upload a complete offer declared against ``company`` and return its data."""
+    return upload_offer_ok(client, token, company=company)
+
+
 def make_verified_offer(client, *, cand_email=CAND, company=ACME, hr_email=HR):
     """Upload, confirm as issuer, verify as admin, then attach pay data."""
     cand = register_candidate(client, cand_email)
@@ -137,18 +77,11 @@ def make_verified_offer(client, *, cand_email=CAND, company=ACME, hr_email=HR):
     hr = register_member(client, hr_email, "hr", company)
     activate_member(hr_email)
 
-    client.post(
-        f"/api/v1/offers/{offer['id']}/issuer-confirmation",
-        headers=bearer(hr),
-        json={"result": "confirmed", "note": "we sent this"},
-    )
+    confirm_issuance(client, hr, offer["id"], result="confirmed", note="we sent this")
 
-    admin = register_candidate(client, ADMIN)
-    set_role(ADMIN, "administrator")
-    decided = client.post(
-        f"/api/v1/verification/offers/{offer['id']}/decision",
-        headers=bearer(admin),
-        json={"decision": "verify", "note": "issuer confirmed"},
+    admin = register_admin(client)
+    decided = decide_verification(
+        client, admin, offer["id"], decision="verify", note="issuer confirmed"
     )
     assert decided.status_code == 200, decided.get_json()
 
@@ -165,9 +98,29 @@ def request_access(client, hr, candidate_user_id, offer_id, **overrides):
         "expires_at": future(),
     }
     body.update(overrides)
-    return client.post(
-        "/api/v1/consents/requests", headers=bearer(hr), json=body
+    return client.post("/api/v1/consents/requests", headers=bearer(hr), json=body)
+
+
+def open_request(client, ctx, **overrides):
+    """Have HR request access to the candidate's verified offer; return the consent id."""
+    created = request_access(
+        client, ctx["hr"], str(user_by_email(CAND).id), ctx["offer_id"], **overrides
     )
+    return created.get_json()["data"]["id"]
+
+
+def decide_consent(client, token, consent_id, **body):
+    """Post a grant/deny decision on a consent request; ``body`` is the JSON payload."""
+    return client.post(
+        f"/api/v1/consents/{consent_id}/decision", headers=bearer(token), json=body
+    )
+
+
+def open_granted_request(client, ctx, **overrides):
+    """Request access as HR and grant it as the candidate; return the consent id."""
+    consent_id = open_request(client, ctx, **overrides)
+    decide_consent(client, ctx["cand"], consent_id, decision="grant")
+    return consent_id
 
 
 def read_compensation(client, token, offer_id, purpose=BENCHMARK):
@@ -212,14 +165,10 @@ def test_hr_request_notifies_candidate_and_is_listed(client):
 
 def test_candidate_grant_then_hr_reads_authorized_fields(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
+    consent_id = open_request(client, ctx)
 
-    granted = client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant", "note": "benchmarking is fine"},
+    granted = decide_consent(
+        client, ctx["cand"], consent_id, decision="grant", note="benchmarking is fine"
     )
     assert granted.status_code == 200
     assert granted.get_json()["data"]["status"] == "granted"
@@ -242,15 +191,9 @@ def test_candidate_grant_then_hr_reads_authorized_fields(client):
 
 def test_candidate_rejects_request_which_blocks_access(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
+    consent_id = open_request(client, ctx)
 
-    denied = client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "deny", "note": "no"},
-    )
+    denied = decide_consent(client, ctx["cand"], consent_id, decision="deny", note="no")
     assert denied.status_code == 200
     assert denied.get_json()["data"]["status"] == "denied"
 
@@ -261,20 +204,7 @@ def test_candidate_rejects_request_which_blocks_access(client):
 
 def test_hr_reads_only_the_scoped_fields(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(
-        client,
-        ctx["hr"],
-        str(cand_user.id),
-        ctx["offer_id"],
-        field_scope=["currency", "base_amount"],
-    )
-    consent_id = created.get_json()["data"]["id"]
-    client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant"},
-    )
+    open_granted_request(client, ctx, field_scope=["currency", "base_amount"])
 
     fields = read_compensation(client, ctx["hr"], ctx["offer_id"]).get_json()["data"]["fields"]
     assert set(fields) == {"currency", "base_amount"}
@@ -284,14 +214,7 @@ def test_hr_reads_only_the_scoped_fields(client):
 
 def test_candidate_can_revoke_and_access_is_blocked(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
-    client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant"},
-    )
+    consent_id = open_granted_request(client, ctx)
     assert read_compensation(client, ctx["hr"], ctx["offer_id"]).status_code == 200
 
     revoked = client.post(
@@ -310,17 +233,10 @@ def test_candidate_can_revoke_and_access_is_blocked(client):
 
 def test_expired_consent_blocks_access(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
-    client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant"},
-    )
+    consent_id = open_granted_request(client, ctx)
 
     consent = db.session.get(ConsentRequest, consent_id)
-    consent.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    consent.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     db.session.commit()
 
     assert read_compensation(client, ctx["hr"], ctx["offer_id"]).status_code == 404
@@ -354,14 +270,7 @@ def test_candidate_can_grant_directly(client):
 
 def test_received_list_exposes_scope_not_values(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
-    client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant"},
-    )
+    open_granted_request(client, ctx)
 
     received = client.get("/api/v1/consents/received", headers=bearer(ctx["hr"]))
     item = received.get_json()["data"][0]
@@ -375,14 +284,7 @@ def test_received_list_exposes_scope_not_values(client):
 # --------------------------------------------------------------------------- #
 def test_consent_only_covers_the_grantee_company(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
-    client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant"},
-    )
+    open_granted_request(client, ctx)
 
     evil = register_member(client, HR_EVIL, "hr", EVIL)
     activate_member(HR_EVIL)
@@ -399,44 +301,23 @@ def test_consent_only_covers_the_grantee_company(client):
 
 def test_consent_only_covers_the_granted_purpose(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
-    client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant"},
-    )
+    open_granted_request(client, ctx)
 
-    assert read_compensation(client, ctx["hr"], ctx["offer_id"], purpose=CONFIRM).status_code == 404
-    assert read_compensation(client, ctx["hr"], ctx["offer_id"], purpose=BENCHMARK).status_code == 200
+    other_purpose = read_compensation(client, ctx["hr"], ctx["offer_id"], purpose=CONFIRM)
+    assert other_purpose.status_code == 404
+    granted_purpose = read_compensation(client, ctx["hr"], ctx["offer_id"], purpose=BENCHMARK)
+    assert granted_purpose.status_code == 200
 
 
 def test_offer_specific_consent_does_not_leak_another_offer(client):
     ctx = make_verified_offer(client)
     second = upload_ok(client, ctx["cand"])
     # Second offer is verified too, so only the offer-scoped consent matters.
-    client.post(
-        f"/api/v1/offers/{second['id']}/issuer-confirmation",
-        headers=bearer(ctx["hr"]),
-        json={"result": "confirmed", "note": "ours"},
-    )
-    admin = ctx["admin"]
-    client.post(
-        f"/api/v1/verification/offers/{second['id']}/decision",
-        headers=bearer(admin),
-        json={"decision": "verify", "note": "confirmed"},
-    )
+    confirm_issuance(client, ctx["hr"], second["id"], result="confirmed", note="ours")
+    decide_verification(client, ctx["admin"], second["id"], decision="verify", note="confirmed")
     set_pay(second["id"])
 
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
-    client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["cand"]),
-        json={"decision": "grant"},
-    )
+    open_granted_request(client, ctx)
 
     assert read_compensation(client, ctx["hr"], ctx["offer_id"]).status_code == 200
     assert read_compensation(client, ctx["hr"], second["id"]).status_code == 404
@@ -461,19 +342,10 @@ def test_hr_cannot_read_compensation_without_consent(client):
 
 def test_stranger_cannot_decide_or_revoke_a_consent(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
+    consent_id = open_request(client, ctx)
 
     intruder = register_candidate(client, OTHER)
-    assert (
-        client.post(
-            f"/api/v1/consents/{consent_id}/decision",
-            headers=bearer(intruder),
-            json={"decision": "grant"},
-        ).status_code
-        == 404
-    )
+    assert decide_consent(client, intruder, consent_id, decision="grant").status_code == 404
     assert (
         client.post(
             f"/api/v1/consents/{consent_id}/revoke", headers=bearer(intruder)
@@ -486,15 +358,9 @@ def test_stranger_cannot_decide_or_revoke_a_consent(client):
 
 def test_hr_cannot_decide_a_consent(client):
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
-    created = request_access(client, ctx["hr"], str(cand_user.id), ctx["offer_id"])
-    consent_id = created.get_json()["data"]["id"]
+    consent_id = open_request(client, ctx)
 
-    resp = client.post(
-        f"/api/v1/consents/{consent_id}/decision",
-        headers=bearer(ctx["hr"]),
-        json={"decision": "grant"},
-    )
+    resp = decide_consent(client, ctx["hr"], consent_id, decision="grant")
     assert resp.status_code == 403
 
 
@@ -539,7 +405,7 @@ def test_hr_cannot_create_a_direct_grant(client):
 
 
 def test_request_requires_a_verified_offer(client):
-    cand = register_candidate(client)
+    cand = register_candidate(client, CAND)
     pending = upload_ok(client, cand)
     hr = register_member(client, HR, "hr", ACME)
     activate_member(HR)
@@ -551,7 +417,7 @@ def test_request_requires_a_verified_offer(client):
 
 def test_request_for_an_offer_owned_by_another_candidate_fails(client):
     ctx = make_verified_offer(client)
-    other = register_candidate(client, OTHER)
+    register_candidate(client, OTHER)
     resp = request_access(client, ctx["hr"], str(user_by_email(OTHER).id), ctx["offer_id"])
     assert resp.status_code == 404
 
@@ -576,30 +442,23 @@ def test_duplicate_request_conflicts(client):
     assert second.get_json()["error"]["code"] == "consent_request_pending"
 
 
-def test_invalid_scope_and_expiry_are_rejected(client):
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param(lambda: {"field_scope": ["salary"]}, id="unknown_field"),
+        pytest.param(
+            lambda: {"expires_at": (datetime.now(UTC) - timedelta(days=1)).isoformat()},
+            id="expiry_in_the_past",
+        ),
+        pytest.param(lambda: {"expires_at": future(400)}, id="expiry_too_far_ahead"),
+        pytest.param(lambda: {"grantee_user_id": None}, id="unexpected_grantee_field"),
+    ],
+)
+def test_invalid_request_is_rejected(client, overrides):
+    """``overrides`` is a factory so time-based values are computed inside the test."""
     ctx = make_verified_offer(client)
-    cand_user = user_by_email(CAND)
 
-    bad_field = request_access(
-        client, ctx["hr"], str(cand_user.id), ctx["offer_id"], field_scope=["salary"]
+    resp = request_access(
+        client, ctx["hr"], str(user_by_email(CAND).id), ctx["offer_id"], **overrides()
     )
-    assert bad_field.status_code == 422
-
-    past = request_access(
-        client,
-        ctx["hr"],
-        str(cand_user.id),
-        ctx["offer_id"],
-        expires_at=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
-    )
-    assert past.status_code == 422
-
-    too_far = request_access(
-        client, ctx["hr"], str(cand_user.id), ctx["offer_id"], expires_at=future(400)
-    )
-    assert too_far.status_code == 422
-
-    unknown = request_access(
-        client, ctx["hr"], str(cand_user.id), ctx["offer_id"], grantee_user_id=None
-    )
-    assert unknown.status_code == 422
+    assert resp.status_code == 422

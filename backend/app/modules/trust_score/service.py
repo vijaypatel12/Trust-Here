@@ -18,8 +18,9 @@ Hard rules honoured here:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 from flask import current_app
 from sqlalchemy import or_
@@ -49,10 +50,12 @@ DEFAULT_EXPIRY_DAYS = 30
 # Small helpers
 # --------------------------------------------------------------------------- #
 def _reason(signal: str, points: int, explanation: str) -> dict[str, Any]:
+    """Build one entry of the explainable ``reasons`` breakdown."""
     return {"signal": signal, "points": int(points), "explanation": explanation}
 
 
 def _email_domain(email: str | None) -> str | None:
+    """Return the lower-cased domain part of an email address, if it has one."""
     if not isinstance(email, str) or "@" not in email:
         return None
     domain = email.rsplit("@", 1)[1].strip().lower()
@@ -60,13 +63,14 @@ def _email_domain(email: str | None) -> str | None:
 
 
 def _company_for(offer: Offer) -> Company | None:
+    """Return the registered company the offer is linked to, if any."""
     if offer.company_id is None:
         return None
     return db.session.get(Company, offer.company_id)
 
 
-def _derived_expiry(offer: Offer):
-    """The verification expiry derived from the issue date, or ``None``.
+def _derived_expiry(offer: Offer) -> date | None:
+    """Return the verification expiry derived from the issue date, or ``None``.
 
     The platform has no explicit ``expiry_date`` column; the verification
     window is computed from ``issued_on`` so completeness stays meaningful.
@@ -80,7 +84,8 @@ def _derived_expiry(offer: Offer):
 # --------------------------------------------------------------------------- #
 # Signals
 # --------------------------------------------------------------------------- #
-def _signal_company_verified(offer: Offer, weights: TrustScoreWeights) -> dict:
+def _signal_company_verified(offer: Offer, weights: TrustScoreWeights) -> dict[str, Any]:
+    """Award points when the offer's company was approved by an administrator."""
     company = _company_for(offer)
     if company is None:
         return _reason(
@@ -103,15 +108,12 @@ def _signal_company_verified(offer: Offer, weights: TrustScoreWeights) -> dict:
 
 
 def _company_representative_domain(offer: Offer) -> str | None:
-    """The email domain of the representative acting for the company, if any."""
+    """Return the email domain of the representative acting for the company, if any."""
     issuer = offer.issued_by
-    domain = _email_domain(getattr(issuer, "email", None) if issuer else None)
-    if domain is not None:
-        return domain
-    return None
+    return _email_domain(getattr(issuer, "email", None) if issuer else None)
 
 
-def _signal_company_domain_match(offer: Offer, weights: TrustScoreWeights) -> dict:
+def _signal_company_domain_match(offer: Offer, weights: TrustScoreWeights) -> dict[str, Any]:
     """Compare the company's registered domain with the representative's domain.
 
     The platform keeps a single registered domain per company (``email_domain``)
@@ -150,7 +152,8 @@ def _signal_company_domain_match(offer: Offer, weights: TrustScoreWeights) -> di
     )
 
 
-def _signal_verification_status(offer: Offer, weights: TrustScoreWeights) -> dict:
+def _signal_verification_status(offer: Offer, weights: TrustScoreWeights) -> dict[str, Any]:
+    """Score the offer's current position in the verification workflow."""
     status = verification_engine.verification_status(offer)
     if status == "Verified":
         return _reason(
@@ -177,7 +180,8 @@ def _signal_verification_status(offer: Offer, weights: TrustScoreWeights) -> dic
     )
 
 
-def _signal_no_exact_duplicate(offer: Offer, weights: TrustScoreWeights) -> dict:
+def _signal_no_exact_duplicate(offer: Offer, weights: TrustScoreWeights) -> dict[str, Any]:
+    """Award points when no other uploaded document shares this file's hash."""
     matches = verification_engine.find_exact_duplicates(
         offer.sha256, exclude_offer_id=offer.id
     )
@@ -195,7 +199,8 @@ def _signal_no_exact_duplicate(offer: Offer, weights: TrustScoreWeights) -> dict
     )
 
 
-def _signal_original_unchanged(offer: Offer, weights: TrustScoreWeights) -> dict:
+def _signal_original_unchanged(offer: Offer, weights: TrustScoreWeights) -> dict[str, Any]:
+    """Score whether the stored bytes still match the hash recorded at upload."""
     if verification_engine.verify_stored_object(offer):
         return _reason(
             ts_config.SIGNAL_ORIGINAL_UNCHANGED,
@@ -212,6 +217,10 @@ def _signal_original_unchanged(offer: Offer, weights: TrustScoreWeights) -> dict
 
 
 def _active_blacklist_subject(offer: Offer, company: Company | None) -> str | None:
+    """Return the subject type of an active blacklist record covering the offer.
+
+    The document hash is checked first, then the company and its email domain.
+    """
     subjects = [("document_hash", offer.sha256)]
     if company is not None:
         subjects.append(("company", str(company.id)))
@@ -233,6 +242,7 @@ def _active_blacklist_subject(offer: Offer, company: Company | None) -> str | No
 
 
 def _open_fraud_report_exists(offer: Offer, company: Company | None) -> bool:
+    """Return whether an open or substantiated report targets the offer or its company."""
     targets = [("offer", str(offer.id)), ("document_hash", offer.sha256)]
     if company is not None:
         targets.append(("company", str(company.id)))
@@ -250,7 +260,8 @@ def _open_fraud_report_exists(offer: Offer, company: Company | None) -> bool:
     return row is not None
 
 
-def _signal_no_fraud_signal(offer: Offer, weights: TrustScoreWeights) -> dict:
+def _signal_no_fraud_signal(offer: Offer, weights: TrustScoreWeights) -> dict[str, Any]:
+    """Score blacklist records and fraud reports connected to the offer."""
     company = _company_for(offer)
     blacklist_subject = _active_blacklist_subject(offer, company)
     if blacklist_subject is not None:
@@ -274,7 +285,8 @@ def _signal_no_fraud_signal(offer: Offer, weights: TrustScoreWeights) -> dict:
     )
 
 
-def _signal_details_complete(offer: Offer, weights: TrustScoreWeights) -> dict:
+def _signal_details_complete(offer: Offer, weights: TrustScoreWeights) -> dict[str, Any]:
+    """Award points when the offer's core identifying details are all present."""
     missing: list[str] = []
     if offer.id is None:
         missing.append("offer id")
@@ -327,6 +339,7 @@ def register_signal_provider(provider: SignalProvider) -> None:
 
 
 def available_providers() -> list[SignalProvider]:
+    """Return the built-in signal providers followed by the registered extras."""
     return [*_DEFAULT_PROVIDERS, *_EXTRA_PROVIDERS]
 
 
@@ -336,6 +349,7 @@ def available_providers() -> list[SignalProvider]:
 def compute_reasons(
     offer: Offer, weights: TrustScoreWeights | None = None
 ) -> list[dict[str, Any]]:
+    """Run every signal provider and return one reason per signal, in order."""
     active = weights or ts_config.get_weights()
     return [provider(offer, active) for provider in available_providers()]
 
@@ -353,7 +367,7 @@ def compute_trust_score(
         "score": int(score),
         "level": ts_config.level_for(int(score), active),
         "reasons": reasons,
-        "calculated_at": datetime.now(timezone.utc),
+        "calculated_at": datetime.now(UTC),
         "pipeline_version": ts_config.PIPELINE_VERSION,
     }
 
@@ -362,6 +376,7 @@ def compute_trust_score(
 # Persistence
 # --------------------------------------------------------------------------- #
 def serialize(row: TrustScoreHistory) -> dict[str, Any]:
+    """Return the JSON-ready representation of a stored trust-score row."""
     return {
         "offer_id": str(row.offer_id),
         "score": row.score,
@@ -375,6 +390,7 @@ def serialize(row: TrustScoreHistory) -> dict[str, Any]:
 
 
 def latest_trust_score(offer: Offer) -> TrustScoreHistory | None:
+    """Return the most recently calculated history row for the offer, if any."""
     return db.session.scalar(
         db.select(TrustScoreHistory)
         .where(TrustScoreHistory.offer_id == offer.id)

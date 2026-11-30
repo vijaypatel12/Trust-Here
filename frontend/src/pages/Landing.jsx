@@ -1,5 +1,5 @@
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import useScrollAnimate from '../hooks/useScrollAnimate';
 import {
   ShieldCheck,
   ScanSearch,
@@ -7,157 +7,467 @@ import {
   Users,
   AlertTriangle,
   Building2,
-  Upload,
   BrainCircuit,
-  BadgeCheck,
-  Handshake,
   Lock,
   Eye,
   KeyRound,
   ArrowRight,
-  ChevronRight,
-  FileWarning,
-  Copy,
-  UserX,
-  DollarSign,
+  ArrowUpRight,
   CheckCircle2,
-  Sparkles,
+  Clock,
 } from 'lucide-react';
+import VerificationVisual from '../components/landing/VerificationVisual';
+import { prefersReducedMotion } from '../components/landing/motion';
+import '../components/landing/landing.css';
 
 /* ═══════════════════════════════════════════════════
-   HERO SECTION
+   MOTION HELPERS
    ═══════════════════════════════════════════════════ */
+
+/**
+ * Adds `is-in` to every `[data-reveal]` element the first time it scrolls
+ * into view. The CSS in landing.css does the actual transition.
+ */
+function useReveal() {
+  useEffect(() => {
+    const els = document.querySelectorAll('[data-reveal]');
+    if (!('IntersectionObserver' in window)) {
+      els.forEach((el) => el.classList.add('is-in'));
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-in');
+            observer.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.15, rootMargin: '0px 0px -40px 0px' },
+    );
+    els.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, []);
+}
+
+/** Number that counts up from zero the first time it becomes visible. */
+function CountUp({ to, decimals = 0, suffix = '', duration = 1600 }) {
+  const ref = useRef(null);
+  const [value, setValue] = useState(() => (prefersReducedMotion() ? to : 0));
+
+  useEffect(() => {
+    if (prefersReducedMotion() || !('IntersectionObserver' in window)) {
+      return undefined;
+    }
+    let frame = 0;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        const start = performance.now();
+        const tick = (now) => {
+          const progress = Math.min(1, (now - start) / duration);
+          const eased = 1 - (1 - progress) ** 3;
+          setValue(to * eased);
+          if (progress < 1) frame = requestAnimationFrame(tick);
+        };
+        frame = requestAnimationFrame(tick);
+      },
+      { threshold: 0.4 },
+    );
+    observer.observe(ref.current);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [to, duration]);
+
+  return (
+    <span ref={ref} className="tabular-nums">
+      {value.toLocaleString('en-US', {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      })}
+      {suffix}
+    </span>
+  );
+}
+
+function scrollToId(e, selector) {
+  e.preventDefault();
+  document.querySelector(selector)?.scrollIntoView({ behavior: 'smooth' });
+}
+
+/** Eyebrow + serif heading + lead paragraph used at the top of each section. */
+function SectionHeading({ eyebrow, title, lead, align = 'left', dark = false }) {
+  const centered = align === 'center';
+  return (
+    <div
+      data-reveal
+      className={centered ? 'mx-auto max-w-2xl text-center' : 'max-w-2xl'}
+    >
+      <span className={`lp-eyebrow ${dark ? 'text-(--lp-gold)' : 'text-(--lp-brass)'}`}>
+        {eyebrow}
+      </span>
+      <h2
+        className={`lp-display mt-5 text-4xl leading-[1.08] font-medium sm:text-5xl ${
+          dark ? 'text-white' : 'text-(--lp-ink)'
+        }`}
+      >
+        {title}
+      </h2>
+      {lead && (
+        <p
+          className={`mt-5 text-lg leading-relaxed ${
+            dark ? 'text-white/70' : 'text-(--lp-muted)'
+          }`}
+        >
+          {lead}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════
+   HERO — animated offer-letter verification
+   ═══════════════════════════════════════════════════ */
+const heroStats = [
+  { to: 10000, suffix: '+', label: 'offers verified' },
+  { to: 500, suffix: '+', label: 'companies on record' },
+  { to: 99.7, decimals: 1, suffix: '%', label: 'detection accuracy' },
+];
+
 function HeroSection() {
   return (
-    <section
-      id="home"
-      className="relative min-h-screen overflow-hidden gradient-hero"
-    >
-      {/* Decorative elements */}
-      <div className="pointer-events-none absolute inset-0">
-        <div className="absolute -left-40 -top-40 h-[600px] w-[600px] rounded-full bg-accent-500/5 blur-3xl" />
-        <div className="absolute -bottom-60 -right-40 h-[500px] w-[500px] rounded-full bg-navy-500/10 blur-3xl" />
-        <div className="absolute left-1/2 top-1/3 h-[400px] w-[400px] -translate-x-1/2 rounded-full bg-accent-400/5 blur-3xl" />
-        {/* Grid pattern overlay */}
-        <div
-          className="absolute inset-0 opacity-[0.03]"
-          style={{
-            backgroundImage:
-              'linear-gradient(rgba(255,255,255,.1) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.1) 1px, transparent 1px)',
-            backgroundSize: '60px 60px',
-          }}
-        />
-      </div>
-
-      <div className="relative mx-auto flex min-h-screen max-w-7xl flex-col items-center justify-center px-4 pb-20 pt-32 text-center sm:px-6 lg:px-8">
-        {/* Badge */}
-        <div className="animate-fade-in-up mb-8 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm text-white/80 backdrop-blur-sm">
-          <Sparkles className="h-4 w-4 text-accent-400" />
-          AI-Powered Verification Platform
-        </div>
-
-        {/* Heading */}
-        <h1 className="animate-fade-in-up animation-delay-100 max-w-4xl text-4xl font-extrabold leading-tight tracking-tight text-white sm:text-5xl md:text-6xl lg:text-7xl">
-          Trust Every Offer.{' '}
-          <span className="bg-gradient-to-r from-accent-300 to-accent-500 bg-clip-text text-transparent">
-            Verify Every Opportunity.
+    <section id="home" className="lp-hero relative overflow-hidden">
+      <div className="relative mx-auto grid min-h-screen max-w-7xl items-center gap-16 px-4 pb-20 pt-32 sm:px-6 lg:grid-cols-12 lg:gap-10 lg:px-8 lg:pt-28">
+        {/* Copy */}
+        <div className="lg:col-span-7">
+          <span className="lp-eyebrow lp-fade-up text-(--lp-gold)">
+            Offer letter verification
           </span>
-        </h1>
 
-        {/* Subtitle */}
-        <p className="animate-fade-in-up animation-delay-200 mt-6 max-w-2xl text-lg leading-relaxed text-white/60 sm:text-xl">
-          An intelligent recruitment verification platform that protects
-          candidates and organizations from fake job offers.
-        </p>
+          <h1 className="lp-display mt-7 text-[2.6rem] leading-[1.04] font-medium text-white sm:text-6xl lg:text-[4.25rem] xl:text-[4.75rem]">
+            <span className="-mb-[0.14em] block overflow-hidden pb-[0.14em]">
+              <span className="lp-rise" style={{ '--d': '120ms' }}>
+                Trust every offer.
+              </span>
+            </span>
+            <span className="-mb-[0.14em] block overflow-hidden pb-[0.14em] text-(--lp-gold) italic">
+              <span className="lp-rise" style={{ '--d': '260ms' }}>
+                Verify every
+              </span>
+            </span>
+            <span className="block overflow-hidden pb-[0.14em] text-(--lp-gold) italic">
+              <span className="lp-rise" style={{ '--d': '400ms' }}>
+                opportunity.
+              </span>
+            </span>
+          </h1>
 
-        {/* CTA Buttons */}
-        <div className="animate-fade-in-up animation-delay-300 mt-10 flex flex-col gap-4 sm:flex-row">
-          <Link
-            to="/register"
-            className="group inline-flex items-center gap-2 rounded-2xl bg-white px-8 py-4 text-sm font-semibold text-navy-900 shadow-xl transition-all hover:-translate-y-0.5 hover:shadow-2xl"
+          <p
+            className="lp-fade-up mt-7 max-w-xl text-lg leading-relaxed text-white/75 sm:text-xl"
+            style={{ '--d': '650ms' }}
           >
-            Get Started
-            <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
-          </Link>
-          <a
-            href="#features"
-            onClick={(e) => {
-              e.preventDefault();
-              document.querySelector('#features')?.scrollIntoView({ behavior: 'smooth' });
-            }}
-            className="inline-flex items-center gap-2 rounded-2xl border border-white/20 bg-white/5 px-8 py-4 text-sm font-semibold text-white backdrop-blur-sm transition-all hover:-translate-y-0.5 hover:bg-white/10"
+            OfferTrust checks an offer letter against the company that issued
+            it, so candidates and employers can tell a genuine offer from a
+            forged one before anyone signs.
+          </p>
+
+          <div
+            className="lp-fade-up mt-10 flex flex-col gap-5 sm:flex-row sm:items-center sm:gap-8"
+            style={{ '--d': '800ms' }}
           >
-            Explore Features
-            <ChevronRight className="h-4 w-4" />
-          </a>
+            <Link
+              to="/register"
+              className="group inline-flex items-center justify-center gap-2.5 rounded-md bg-(--lp-paper) px-7 py-4 text-base font-semibold text-(--lp-ink) transition-all duration-300 hover:-translate-y-0.5 hover:bg-white hover:shadow-[0_16px_32px_-12px_rgb(0_0_0/0.6)]"
+            >
+              Get started
+              <ArrowRight className="h-4 w-4 transition-transform duration-300 group-hover:translate-x-1" />
+            </Link>
+            <a
+              href="#how-it-works"
+              onClick={(e) => scrollToId(e, '#how-it-works')}
+              className="lp-link self-start pb-1 text-base font-semibold text-white sm:self-auto"
+            >
+              See how it works
+            </a>
+          </div>
+
+          <dl
+            className="lp-fade-up mt-14 grid max-w-xl grid-cols-3 gap-6 border-t border-white/15 pt-8"
+            style={{ '--d': '950ms' }}
+          >
+            {heroStats.map(({ label, ...count }) => (
+              <div key={label}>
+                <dd className="lp-display text-3xl font-medium text-white sm:text-4xl">
+                  <CountUp {...count} />
+                </dd>
+                <dt className="mt-1.5 text-sm text-white/65">{label}</dt>
+              </div>
+            ))}
+          </dl>
         </div>
 
-        {/* Dashboard Preview */}
-        <div className="animate-fade-in-up animation-delay-500 mt-16 w-full max-w-5xl">
-          <div className="rounded-2xl border border-white/10 bg-white/5 p-2 shadow-2xl backdrop-blur-sm">
-            <div className="rounded-xl bg-white/[0.97] p-1 shadow-inner">
-              {/* Fake browser chrome */}
-              <div className="flex items-center gap-2 border-b border-gray-100 px-4 py-3">
-                <div className="flex gap-1.5">
-                  <span className="h-3 w-3 rounded-full bg-red-400" />
-                  <span className="h-3 w-3 rounded-full bg-yellow-400" />
-                  <span className="h-3 w-3 rounded-full bg-green-400" />
-                </div>
-                <div className="mx-auto flex items-center gap-2 rounded-lg bg-gray-100 px-4 py-1.5 text-xs text-gray-400">
-                  <Lock className="h-3 w-3" />
-                  app.offertrust.com/dashboard
-                </div>
-              </div>
-              {/* Dashboard mockup content */}
-              <div className="p-6">
-                <div className="grid gap-4 sm:grid-cols-3">
-                  {[
-                    { label: 'Verified Offers', value: '1,043', pct: '+12%', color: 'bg-success-50 text-success-600' },
-                    { label: 'Pending Review', value: '28', pct: '-3%', color: 'bg-warning-50 text-warning-600' },
-                    { label: 'Trust Score', value: '94.6%', pct: '+1.4%', color: 'bg-accent-50 text-accent-600' },
-                  ].map((s) => (
-                    <div key={s.label} className="rounded-xl border border-gray-100 bg-white p-4">
-                      <p className="text-xs font-medium text-gray-400">{s.label}</p>
-                      <div className="mt-1 flex items-end justify-between">
-                        <span className="text-2xl font-bold text-navy-900">{s.value}</span>
-                        <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${s.color}`}>
-                          {s.pct}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-                {/* Fake chart bars */}
-                <div className="mt-6 flex items-end gap-2 h-28">
-                  {[40, 55, 35, 65, 50, 72, 60, 80, 55, 68, 75, 85].map((h, i) => (
+        {/* Visual */}
+        <div className="lp-fade-up lg:col-span-5" style={{ '--d': '500ms' }}>
+          <VerificationVisual />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ═══════════════════════════════════════════════════
+   DASHBOARD PREVIEW — readable chart
+   ═══════════════════════════════════════════════════ */
+const monthly = [
+  { month: 'Dec', year: 2025, value: 612 },
+  { month: 'Jan', year: 2026, value: 655 },
+  { month: 'Feb', year: 2026, value: 701 },
+  { month: 'Mar', year: 2026, value: 688 },
+  { month: 'Apr', year: 2026, value: 742 },
+  { month: 'May', year: 2026, value: 790 },
+  { month: 'Jun', year: 2026, value: 765 },
+  { month: 'Jul', year: 2026, value: 838 },
+  { month: 'Aug', year: 2026, value: 871 },
+  { month: 'Sep', year: 2026, value: 905 },
+  { month: 'Oct', year: 2026, value: 962 },
+  { month: 'Nov', year: 2026, value: 1043 },
+];
+const Y_MAX = 1200;
+const Y_TICKS = [0, 300, 600, 900, 1200];
+
+const outcomes = [
+  { label: 'Verified', value: 1043, icon: CheckCircle2, tone: 'text-emerald-700' },
+  { label: 'Flagged as fraudulent', value: 74, icon: AlertTriangle, tone: 'text-red-700' },
+  { label: 'Awaiting review', value: 28, icon: Clock, tone: 'text-amber-700' },
+];
+const OUTCOME_TOTAL = outcomes.reduce((sum, o) => sum + o.value, 0);
+
+const fmt = (n) => n.toLocaleString('en-US');
+
+function MonthlyChart() {
+  const [active, setActive] = useState(null);
+  const last = monthly.length - 1;
+
+  return (
+    <figure data-reveal className="m-0">
+      <figcaption className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="lp-display text-xl font-medium text-(--lp-ink)">
+          Offers verified per month
+        </span>
+        <span className="text-sm text-(--lp-muted)">Dec 2025 – Nov 2026</span>
+      </figcaption>
+
+      <div className="mt-6 flex gap-3" aria-hidden="true">
+        {/* Y axis */}
+        <div className="relative h-60 w-9 shrink-0 text-right text-xs text-(--lp-muted) tabular-nums">
+          {Y_TICKS.map((t) => (
+            <span
+              key={t}
+              className="absolute right-0 translate-y-1/2"
+              style={{ bottom: `${(t / Y_MAX) * 100}%` }}
+            >
+              {fmt(t)}
+            </span>
+          ))}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          {/* Plot */}
+          <div className="relative h-60">
+            {Y_TICKS.map((t) => (
+              <span
+                key={t}
+                className={`absolute inset-x-0 h-px ${t === 0 ? 'bg-gray-400' : 'bg-gray-200'}`}
+                style={{ bottom: `${(t / Y_MAX) * 100}%` }}
+              />
+            ))}
+
+            <div
+              className="absolute inset-0 flex items-end gap-1 sm:gap-2"
+              onMouseLeave={() => setActive(null)}
+            >
+              {monthly.map((d, i) => {
+                const height = (d.value / Y_MAX) * 100;
+                const isActive = active === i;
+                const tipAlign =
+                  i < 2 ? 'left-0' : i > last - 2 ? 'right-0' : 'left-1/2 -translate-x-1/2';
+                return (
+                  <div
+                    key={d.month}
+                    className="relative h-full flex-1"
+                    onMouseEnter={() => setActive(i)}
+                  >
                     <div
-                      key={i}
-                      className="flex-1 rounded-t-md bg-gradient-to-t from-navy-700 to-navy-500 opacity-80"
-                      style={{ height: `${h}%` }}
+                      className={`lp-bar absolute inset-x-0 bottom-0 mx-auto max-w-10 rounded-t ${
+                        isActive ? 'bg-(--lp-ink)' : 'bg-(--lp-navy)'
+                      }`}
+                      style={{ height: `${height}%`, '--d': `${i * 55}ms` }}
                     />
-                  ))}
-                </div>
-              </div>
+
+                    {/* Direct label on the latest month only */}
+                    {i === last && !isActive && (
+                      <span
+                        className="absolute right-0 mb-1.5 text-xs font-semibold text-(--lp-ink) tabular-nums sm:left-1/2 sm:right-auto sm:-translate-x-1/2"
+                        style={{ bottom: `${height}%` }}
+                      >
+                        {fmt(d.value)}
+                      </span>
+                    )}
+
+                    {isActive && (
+                      <div
+                        className={`pointer-events-none absolute z-10 mb-2 rounded-md bg-(--lp-ink) px-3 py-2 text-left whitespace-nowrap shadow-lg ${tipAlign}`}
+                        style={{ bottom: `${height}%` }}
+                      >
+                        <p className="text-xs text-white/70">
+                          {d.month} {d.year}
+                        </p>
+                        <p className="text-sm font-semibold text-white tabular-nums">
+                          {fmt(d.value)} verified
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
-        </div>
 
-        {/* Social proof */}
-        <div className="animate-fade-in-up animation-delay-700 mt-12 flex flex-wrap items-center justify-center gap-6 text-sm text-white/40">
-          <span className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-accent-400" />
-            10,000+ Offers Verified
-          </span>
-          <span className="hidden h-1 w-1 rounded-full bg-white/20 sm:block" />
-          <span className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-accent-400" />
-            500+ Companies Trusted
-          </span>
-          <span className="hidden h-1 w-1 rounded-full bg-white/20 sm:block" />
-          <span className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-accent-400" />
-            99.7% Detection Accuracy
-          </span>
+          {/* X axis */}
+          <div className="mt-2 flex h-4 gap-1 text-xs text-(--lp-muted) sm:gap-2">
+            {monthly.map((d, i) => (
+              <span key={d.month} className="relative min-w-0 flex-1">
+                <span
+                  className={`absolute left-1/2 -translate-x-1/2 ${
+                    i % 2 === 0 ? 'hidden sm:inline' : ''
+                  } ${active === i ? 'font-semibold text-(--lp-ink)' : ''}`}
+                >
+                  {d.month}
+                </span>
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Same data for screen readers */}
+      <div className="sr-only">
+      <table>
+        <caption>Offers verified per month, December 2025 to November 2026</caption>
+        <thead>
+          <tr>
+            <th scope="col">Month</th>
+            <th scope="col">Offers verified</th>
+          </tr>
+        </thead>
+        <tbody>
+          {monthly.map((d) => (
+            <tr key={d.month}>
+              <th scope="row">
+                {d.month} {d.year}
+              </th>
+              <td>{d.value}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      </div>
+    </figure>
+  );
+}
+
+function OutcomeBreakdown() {
+  return (
+    <div data-reveal style={{ '--d': '150ms' }}>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="lp-display text-xl font-medium text-(--lp-ink)">
+          Outcome of checks
+        </span>
+        <span className="text-sm text-(--lp-muted)">Nov 2026</span>
+      </div>
+
+      <ul className="mt-6 space-y-6">
+        {outcomes.map(({ label, value, icon: Icon, tone }, i) => {
+          const share = (value / OUTCOME_TOTAL) * 100;
+          return (
+            <li key={label}>
+              <div className="flex items-center justify-between gap-3 text-sm">
+                <span className="flex items-center gap-2 font-medium text-(--lp-text)">
+                  <Icon className={`h-4 w-4 ${tone}`} />
+                  {label}
+                </span>
+                <span className="text-(--lp-text) tabular-nums">
+                  <span className="font-semibold">{fmt(value)}</span>
+                  <span className="text-(--lp-muted)"> &middot; {share.toFixed(1)}%</span>
+                </span>
+              </div>
+              <div className="mt-2 h-2 overflow-hidden rounded-full bg-gray-100">
+                <div
+                  className="lp-meter h-full rounded-full bg-(--lp-navy)"
+                  style={{ width: `${Math.max(share, 1.5)}%`, '--d': `${300 + i * 120}ms` }}
+                />
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      <p className="mt-6 border-t border-(--lp-line) pt-4 text-sm text-(--lp-muted)">
+        {fmt(OUTCOME_TOTAL)} offer letters checked in total.
+      </p>
+    </div>
+  );
+}
+
+const tiles = [
+  { label: 'Verified this month', to: 1043, note: 'Up 8.4% on October' },
+  { label: 'Awaiting review', to: 28, note: 'Median wait 3 hours' },
+  { label: 'Average trust score', to: 94.6, decimals: 1, note: 'Out of 100' },
+];
+
+function PreviewSection() {
+  return (
+    <section className="bg-(--lp-paper) py-24 sm:py-32">
+      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+        <SectionHeading
+          eyebrow="The dashboard"
+          title="Every verification, in plain view."
+          lead="One screen shows what was checked, what passed and what needs a second look. No digging through inboxes or spreadsheets."
+        />
+
+        <div className="mt-14 rounded-md border border-(--lp-line) bg-white shadow-[0_30px_60px_-30px_rgb(12_27_46/0.25)]">
+          <div className="flex items-center justify-between border-b border-(--lp-line) px-6 py-4 sm:px-8">
+            <p className="text-sm font-semibold text-(--lp-ink)">Verification overview</p>
+            <p className="text-xs tracking-wide text-(--lp-muted) uppercase">Sample data</p>
+          </div>
+
+          {/* Stat tiles */}
+          <dl data-reveal className="grid divide-y divide-(--lp-line) border-b border-(--lp-line) sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+            {tiles.map(({ label, note, ...count }) => (
+              <div key={label} className="px-6 py-6 sm:px-8">
+                <dt className="text-sm font-medium text-(--lp-muted)">{label}</dt>
+                <dd className="lp-display mt-2 text-4xl font-medium text-(--lp-ink)">
+                  <CountUp {...count} duration={1400} />
+                </dd>
+                <dd className="mt-1 text-sm text-(--lp-muted)">{note}</dd>
+              </div>
+            ))}
+          </dl>
+
+          {/* Charts */}
+          <div className="grid gap-12 px-6 py-8 sm:px-8 lg:grid-cols-5 lg:gap-14">
+            <div className="lg:col-span-3">
+              <MonthlyChart />
+            </div>
+            <div className="lg:col-span-2 lg:border-l lg:border-(--lp-line) lg:pl-14">
+              <OutcomeBreakdown />
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -169,76 +479,63 @@ function HeroSection() {
    ═══════════════════════════════════════════════════ */
 const problems = [
   {
-    icon: FileWarning,
-    title: 'Fake Offer Letters',
+    title: 'Fake offer letters',
     description:
-      'Fraudulent offer letters with forged company details deceive thousands of candidates every year, causing financial and emotional damage.',
-    color: 'text-danger-500',
-    bg: 'bg-danger-50',
+      'Letters with forged company details deceive thousands of candidates every year, at real financial and emotional cost.',
   },
   {
-    icon: Copy,
-    title: 'Duplicate Documents',
+    title: 'Duplicate documents',
     description:
-      'Reused or cloned offer documents circulate widely, making it nearly impossible for candidates to tell authentic letters from fakes.',
-    color: 'text-warning-500',
-    bg: 'bg-warning-50',
+      'Cloned and reused offer documents circulate widely, and a copy is hard to tell from the original by eye.',
   },
   {
-    icon: UserX,
-    title: 'Recruitment Fraud',
+    title: 'Recruitment fraud',
     description:
-      'Bad actors impersonate real companies, run fake interview pipelines, and extract personal data or upfront fees from unsuspecting applicants.',
-    color: 'text-navy-600',
-    bg: 'bg-navy-100',
+      'Impostors pose as real companies, run fake interview pipelines and extract personal data or upfront fees from applicants.',
   },
   {
-    icon: DollarSign,
-    title: 'Compensation Opacity',
+    title: 'Compensation opacity',
     description:
-      "Without a secure, consent-based system for salary verification, candidates can't confirm whether their offer is competitive or legitimate.",
-    color: 'text-accent-600',
-    bg: 'bg-accent-100',
+      'Without a consent-based way to confirm salary details, a candidate cannot tell whether an offer is competitive or even legitimate.',
   },
 ];
 
 function ProblemSection() {
   return (
-    <section className="relative bg-gray-50 py-24 sm:py-32">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        {/* Header */}
-        <div className="mx-auto max-w-2xl text-center">
-          <span className="inline-block rounded-full bg-danger-50 px-4 py-1.5 text-xs font-semibold tracking-wide text-danger-600 uppercase">
-            The Problem
-          </span>
-          <h2 className="mt-4 text-3xl font-bold tracking-tight text-navy-900 sm:text-4xl">
-            Job Offer Fraud Is a{' '}
-            <span className="text-danger-500">Growing Crisis</span>
-          </h2>
-          <p className="mt-4 text-lg text-gray-500">
-            Every year, millions of candidates fall victim to fake recruitment
-            schemes. The current system lacks the tools to fight back.
-          </p>
+    <section className="bg-white py-24 sm:py-32">
+      <div className="mx-auto grid max-w-7xl gap-14 px-4 sm:px-6 lg:grid-cols-12 lg:px-8">
+        <div className="lg:col-span-5">
+          <div className="lg:sticky lg:top-28">
+            <SectionHeading
+              eyebrow="The problem"
+              title={
+                <>
+                  Job offer fraud is <em>growing</em>, and hard to spot.
+                </>
+              }
+              lead="A convincing letterhead takes minutes to copy. Candidates and hiring teams have had no reliable way to check one."
+            />
+          </div>
         </div>
 
-        {/* Cards */}
-        <div className="mt-16 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
-          {problems.map(({ icon: Icon, title, description, color, bg }, idx) => (
-            <div
+        <ol className="border-t border-(--lp-line) lg:col-span-7">
+          {problems.map(({ title, description }, i) => (
+            <li
               key={title}
-              className="scroll-animate group rounded-2xl border border-gray-200 bg-white p-6 shadow-card transition-all duration-300 hover:-translate-y-1 hover:shadow-card-hover"
-              style={{ animationDelay: `${idx * 100}ms` }}
+              data-reveal
+              style={{ '--d': `${i * 90}ms` }}
+              className="group flex gap-6 border-b border-(--lp-line) py-8 sm:gap-10"
             >
-              <div className={`mb-4 inline-flex rounded-xl p-3 ${bg}`}>
-                <Icon className={`h-6 w-6 ${color}`} />
+              <span className="lp-display w-10 shrink-0 text-2xl text-(--lp-brass) italic">
+                {String(i + 1).padStart(2, '0')}
+              </span>
+              <div className="transition-transform duration-300 group-hover:translate-x-1.5">
+                <h3 className="lp-display text-2xl font-medium text-(--lp-ink)">{title}</h3>
+                <p className="mt-2 max-w-xl leading-relaxed text-(--lp-muted)">{description}</p>
               </div>
-              <h3 className="text-lg font-semibold text-navy-900">{title}</h3>
-              <p className="mt-2 text-sm leading-relaxed text-gray-500">
-                {description}
-              </p>
-            </div>
+            </li>
           ))}
-        </div>
+        </ol>
       </div>
     </section>
   );
@@ -250,85 +547,64 @@ function ProblemSection() {
 const features = [
   {
     icon: BrainCircuit,
-    title: 'AI Offer Verification',
+    title: 'Offer verification',
     description:
-      'Machine-learning models analyze document structure, metadata, and company patterns to detect fraudulent offer letters instantly.',
+      'Document structure, metadata and issuer details are analysed against company records to catch forged letters in seconds.',
   },
   {
     icon: ScanSearch,
-    title: 'Duplicate Detection',
+    title: 'Duplicate detection',
     description:
-      'Advanced fingerprinting technology identifies cloned or reused documents across the entire verification database.',
+      'Each letter is fingerprinted, so a cloned or reused document is recognised wherever it turns up.',
   },
   {
     icon: FileUp,
-    title: 'Secure Document Upload',
+    title: 'Secure document upload',
     description:
-      'End-to-end encrypted uploads ensure your sensitive offer documents are protected during and after verification.',
+      'Uploads are encrypted in transit and at rest, during verification and after it.',
   },
   {
     icon: Users,
-    title: 'Consent-Based Salary Sharing',
+    title: 'Consent-based salary sharing',
     description:
-      'Candidates and organizations share compensation data transparently with explicit, revocable consent controls.',
+      'Compensation details are shared only with explicit consent, which either side can withdraw.',
   },
   {
     icon: AlertTriangle,
-    title: 'Fraud Reporting',
+    title: 'Fraud reporting',
     description:
-      'Community-driven fraud reports build a living database that strengthens detection algorithms over time.',
+      'Reports from candidates and employers feed a shared record that sharpens detection over time.',
   },
   {
     icon: Building2,
-    title: 'Verified Company Profiles',
+    title: 'Verified company profiles',
     description:
-      'Companies undergo rigorous validation to earn a Verified badge, giving candidates confidence in every offer.',
+      'Companies are validated before they earn a Verified mark, so candidates know who is behind an offer.',
   },
 ];
 
 function FeaturesSection() {
   return (
-    <section id="features" className="relative bg-white py-24 sm:py-32">
-      {/* Subtle background accent */}
-      <div className="pointer-events-none absolute right-0 top-0 h-96 w-96 rounded-full bg-navy-50 blur-3xl" />
+    <section id="features" className="bg-(--lp-paper) py-24 sm:py-32">
+      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+        <SectionHeading
+          eyebrow="Features"
+          title="Everything needed to stay protected."
+          lead="Tools to verify an offer, detect a forgery and keep sensitive documents private."
+        />
 
-      <div className="relative mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        {/* Header */}
-        <div className="mx-auto max-w-2xl text-center">
-          <span className="inline-block rounded-full bg-navy-100 px-4 py-1.5 text-xs font-semibold tracking-wide text-navy-700 uppercase">
-            Features
-          </span>
-          <h2 className="mt-4 text-3xl font-bold tracking-tight text-navy-900 sm:text-4xl">
-            Everything You Need to{' '}
-            <span className="bg-gradient-to-r from-navy-700 to-accent-500 bg-clip-text text-transparent">
-              Stay Protected
-            </span>
-          </h2>
-          <p className="mt-4 text-lg text-gray-500">
-            A comprehensive suite of AI-driven tools designed to verify, detect,
-            and prevent job offer fraud.
-          </p>
-        </div>
-
-        {/* Feature grid */}
-        <div className="mt-16 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-          {features.map(({ icon: Icon, title, description }, idx) => (
+        <div className="mt-14 grid border-l border-t border-(--lp-line) sm:grid-cols-2 lg:grid-cols-3">
+          {features.map(({ icon: Icon, title, description }, i) => (
             <div
               key={title}
-              className="scroll-animate group relative rounded-2xl border border-gray-100 bg-white p-8 transition-all duration-300 hover:-translate-y-1 hover:border-navy-200 hover:shadow-card-hover"
-              style={{ animationDelay: `${idx * 80}ms` }}
+              data-reveal
+              style={{ '--d': `${(i % 3) * 90}ms` }}
+              className="group relative border-b border-r border-(--lp-line) bg-(--lp-paper) p-8 transition-colors duration-300 hover:bg-white sm:p-10"
             >
-              {/* Hover glow */}
-              <div className="absolute inset-0 rounded-2xl bg-gradient-to-br from-navy-50/50 to-accent-50/50 opacity-0 transition-opacity group-hover:opacity-100" />
-              <div className="relative">
-                <div className="mb-5 inline-flex rounded-2xl bg-navy-50 p-3.5 transition-colors group-hover:bg-navy-100">
-                  <Icon className="h-6 w-6 text-navy-700" />
-                </div>
-                <h3 className="text-lg font-semibold text-navy-900">{title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-gray-500">
-                  {description}
-                </p>
-              </div>
+              <span className="absolute inset-x-0 top-0 h-0.5 origin-left scale-x-0 bg-(--lp-brass) transition-transform duration-500 group-hover:scale-x-100" />
+              <Icon className="h-6 w-6 text-(--lp-navy)" strokeWidth={1.5} />
+              <h3 className="lp-display mt-6 text-2xl font-medium text-(--lp-ink)">{title}</h3>
+              <p className="mt-3 leading-relaxed text-(--lp-muted)">{description}</p>
             </div>
           ))}
         </div>
@@ -342,82 +618,58 @@ function FeaturesSection() {
    ═══════════════════════════════════════════════════ */
 const steps = [
   {
-    num: '01',
-    icon: Upload,
     title: 'Upload',
     description:
-      'Securely upload your offer letter through our encrypted portal. We support PDF, images, and document files.',
+      'Send the offer letter through the encrypted portal as a PDF, image or document file.',
   },
   {
-    num: '02',
-    icon: BrainCircuit,
-    title: 'Analyze',
+    title: 'Analyse',
     description:
-      'Our AI engine scans the document for structural anomalies, metadata inconsistencies, and known fraud patterns.',
+      'The letter is scanned for structural anomalies, metadata inconsistencies and known fraud patterns.',
   },
   {
-    num: '03',
-    icon: BadgeCheck,
     title: 'Verify',
     description:
-      'Cross-reference against verified company profiles and our global database to confirm document authenticity.',
+      'Its details are cross-checked against the verified profile of the company that issued it.',
   },
   {
-    num: '04',
-    icon: Handshake,
     title: 'Trust',
     description:
-      'Receive a Trust Score and verification certificate. Move forward with confidence in your opportunity.',
+      'You receive a trust score and a verification certificate, and can proceed with confidence.',
   },
 ];
 
 function HowItWorksSection() {
   return (
-    <section id="how-it-works" className="relative overflow-hidden bg-gray-50 py-24 sm:py-32">
+    <section id="how-it-works" className="bg-white py-24 sm:py-32">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        {/* Header */}
-        <div className="mx-auto max-w-2xl text-center">
-          <span className="inline-block rounded-full bg-accent-100 px-4 py-1.5 text-xs font-semibold tracking-wide text-accent-600 uppercase">
-            How It Works
-          </span>
-          <h2 className="mt-4 text-3xl font-bold tracking-tight text-navy-900 sm:text-4xl">
-            Four Simple Steps to{' '}
-            <span className="bg-gradient-to-r from-navy-700 to-accent-500 bg-clip-text text-transparent">
-              Verification
-            </span>
-          </h2>
-          <p className="mt-4 text-lg text-gray-500">
-            From upload to trust — our streamlined process makes verification
-            effortless.
-          </p>
-        </div>
+        <SectionHeading
+          eyebrow="How it works"
+          title="Four steps from upload to trust."
+          lead="The process is the same for every letter, whoever sent it."
+        />
 
-        {/* Steps */}
-        <div className="relative mt-20">
-          {/* Connecting line (desktop) */}
-          <div className="absolute left-0 right-0 top-16 hidden h-0.5 bg-gradient-to-r from-navy-200 via-accent-300 to-navy-200 lg:block" />
+        <div data-reveal className="relative mt-16">
+          {/* Line that draws across as the section enters */}
+          <span className="lp-draw absolute inset-x-0 top-0 hidden h-px bg-(--lp-brass) lg:block" />
 
-          <div className="grid gap-8 sm:grid-cols-2 lg:grid-cols-4">
-            {steps.map(({ num, icon: Icon, title, description }, idx) => (
-              <div
+          <ol className="grid gap-12 sm:grid-cols-2 lg:grid-cols-4 lg:gap-10">
+            {steps.map(({ title, description }, i) => (
+              <li
                 key={title}
-                className="scroll-animate relative text-center"
-                style={{ animationDelay: `${idx * 150}ms` }}
+                data-reveal
+                style={{ '--d': `${200 + i * 160}ms` }}
+                className="relative lg:pt-10"
               >
-                {/* Circle */}
-                <div className="relative mx-auto mb-6 flex h-32 w-32 flex-col items-center justify-center rounded-full border-2 border-navy-200 bg-white shadow-lg transition-transform duration-300 hover:scale-105">
-                  <span className="text-xs font-bold tracking-widest text-accent-500">
-                    STEP {num}
-                  </span>
-                  <Icon className="mt-1 h-8 w-8 text-navy-700" />
-                </div>
-                <h3 className="text-xl font-bold text-navy-900">{title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-gray-500">
-                  {description}
-                </p>
-              </div>
+                <span className="absolute -top-1 left-0 hidden h-2 w-2 rounded-full bg-(--lp-brass) lg:block" />
+                <span className="lp-display text-6xl leading-none text-(--lp-brass) italic">
+                  {i + 1}
+                </span>
+                <h3 className="lp-display mt-4 text-2xl font-medium text-(--lp-ink)">{title}</h3>
+                <p className="mt-2 leading-relaxed text-(--lp-muted)">{description}</p>
+              </li>
             ))}
-          </div>
+          </ol>
         </div>
       </div>
     </section>
@@ -430,97 +682,94 @@ function HowItWorksSection() {
 const securityPoints = [
   {
     icon: Lock,
-    title: 'End-to-End Encryption',
+    title: 'End-to-end encryption',
     description:
-      'All documents are encrypted at rest and in transit using AES-256 and TLS 1.3, ensuring your sensitive data never leaks.',
+      'Documents are encrypted at rest with AES-256 and in transit with TLS 1.3.',
   },
   {
     icon: Eye,
-    title: 'Privacy by Design',
+    title: 'Privacy by design',
     description:
-      "We follow GDPR and data-minimization principles. We collect only what's needed and purge data on your schedule.",
+      'We follow GDPR and data-minimisation principles: only what is needed is collected, and it is purged on your schedule.',
   },
   {
     icon: KeyRound,
-    title: 'Consent-Based Access',
+    title: 'Consent-based access',
     description:
-      'No one sees your documents without your explicit, granular permission. Revoke access at any time with a single click.',
+      'Nobody sees a document without your explicit permission, and you can revoke access at any time.',
   },
+];
+
+const securityStatus = [
+  { label: 'Encryption', status: 'AES-256 active' },
+  { label: 'Data residency', status: 'India / EU' },
+  { label: 'Compliance', status: 'GDPR ready' },
+  { label: 'Last audit', status: 'Nov 2026' },
 ];
 
 function SecuritySection() {
   return (
-    <section id="security" className="relative overflow-hidden py-24 sm:py-32">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        <div className="grid items-center gap-16 lg:grid-cols-2">
-          {/* Left — visual */}
-          <div className="scroll-animate relative">
-            <div className="relative mx-auto max-w-md">
-              {/* Background shape */}
-              <div className="absolute -inset-4 rounded-3xl bg-gradient-to-br from-navy-100 to-accent-50 opacity-60 blur-2xl" />
-              <div className="relative rounded-3xl border border-gray-200 bg-white p-8 shadow-elevated">
-                <div className="flex items-center gap-3 border-b border-gray-100 pb-6">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-navy-700">
-                    <ShieldCheck className="h-6 w-6 text-white" />
-                  </div>
-                  <div>
-                    <p className="font-semibold text-navy-900">Security Status</p>
-                    <p className="text-sm text-gray-400">All systems operational</p>
-                  </div>
-                </div>
-                <div className="mt-6 space-y-4">
-                  {[
-                    { label: 'Encryption', status: 'AES-256 Active', ok: true },
-                    { label: 'Data Residency', status: 'India / EU', ok: true },
-                    { label: 'Compliance', status: 'GDPR Ready', ok: true },
-                    { label: 'Last Audit', status: 'Nov 2026', ok: true },
-                  ].map((item) => (
-                    <div key={item.label} className="flex items-center justify-between rounded-xl bg-gray-50 px-4 py-3">
-                      <span className="text-sm font-medium text-gray-600">{item.label}</span>
-                      <span className="flex items-center gap-1.5 text-sm font-semibold text-success-600">
-                        <CheckCircle2 className="h-4 w-4" />
-                        {item.status}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+    <section id="security" className="bg-(--lp-paper) py-24 sm:py-32">
+      <div className="mx-auto grid max-w-7xl items-center gap-16 px-4 sm:px-6 lg:grid-cols-2 lg:px-8">
+        {/* Status panel */}
+        <div data-reveal className="order-last lg:order-first">
+          <div className="mx-auto max-w-md rounded-md border border-(--lp-line) bg-white p-8 shadow-[0_30px_60px_-30px_rgb(12_27_46/0.25)]">
+            <div className="flex items-center gap-4 border-b border-(--lp-line) pb-6">
+              <div className="flex h-12 w-12 items-center justify-center rounded-md bg-(--lp-ink)">
+                <ShieldCheck className="h-6 w-6 text-(--lp-gold)" strokeWidth={1.5} />
+              </div>
+              <div>
+                <p className="lp-display text-xl font-medium text-(--lp-ink)">Security status</p>
+                <p className="text-sm text-(--lp-muted)">All systems operational</p>
               </div>
             </div>
-          </div>
-
-          {/* Right — text */}
-          <div>
-            <span className="inline-block rounded-full bg-navy-100 px-4 py-1.5 text-xs font-semibold tracking-wide text-navy-700 uppercase">
-              Security &amp; Privacy
-            </span>
-            <h2 className="mt-4 text-3xl font-bold tracking-tight text-navy-900 sm:text-4xl">
-              Your Data Is{' '}
-              <span className="bg-gradient-to-r from-navy-700 to-accent-500 bg-clip-text text-transparent">
-                Non-Negotiable
-              </span>
-            </h2>
-            <p className="mt-4 text-lg text-gray-500">
-              We built OfferTrust with security at its core — not as an
-              afterthought. Every layer is hardened so you can verify with
-              confidence.
-            </p>
-
-            <div className="mt-10 space-y-8">
-              {securityPoints.map(({ icon: Icon, title, description }) => (
-                <div key={title} className="flex gap-4">
-                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-navy-50">
-                    <Icon className="h-5 w-5 text-navy-700" />
-                  </div>
-                  <div>
-                    <h4 className="font-semibold text-navy-900">{title}</h4>
-                    <p className="mt-1 text-sm leading-relaxed text-gray-500">
-                      {description}
-                    </p>
-                  </div>
-                </div>
+            <ul>
+              {securityStatus.map(({ label, status }, i) => (
+                <li
+                  key={label}
+                  data-reveal
+                  style={{ '--d': `${200 + i * 110}ms` }}
+                  className="flex items-center justify-between border-b border-(--lp-line) py-4 last:border-b-0 last:pb-0"
+                >
+                  <span className="text-sm text-(--lp-muted)">{label}</span>
+                  <span className="flex items-center gap-2 text-sm font-semibold text-(--lp-ink)">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                    {status}
+                  </span>
+                </li>
               ))}
-            </div>
+            </ul>
           </div>
+        </div>
+
+        {/* Copy */}
+        <div>
+          <SectionHeading
+            eyebrow="Security & privacy"
+            title={
+              <>
+                Your data is <em>non-negotiable</em>.
+              </>
+            }
+            lead="Security was designed in from the start, not added afterwards."
+          />
+
+          <ul className="mt-10 space-y-8">
+            {securityPoints.map(({ icon: Icon, title, description }, i) => (
+              <li
+                key={title}
+                data-reveal
+                style={{ '--d': `${i * 110}ms` }}
+                className="flex gap-5"
+              >
+                <Icon className="mt-1 h-5 w-5 shrink-0 text-(--lp-brass)" strokeWidth={1.75} />
+                <div>
+                  <h3 className="lp-display text-xl font-medium text-(--lp-ink)">{title}</h3>
+                  <p className="mt-1.5 leading-relaxed text-(--lp-muted)">{description}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
         </div>
       </div>
     </section>
@@ -532,37 +781,30 @@ function SecuritySection() {
    ═══════════════════════════════════════════════════ */
 function CTASection() {
   return (
-    <section className="relative overflow-hidden gradient-navy py-24 sm:py-32">
-      <div className="pointer-events-none absolute inset-0">
-        <div className="absolute -left-32 -top-32 h-96 w-96 rounded-full bg-accent-500/10 blur-3xl" />
-        <div className="absolute -bottom-32 -right-32 h-96 w-96 rounded-full bg-navy-400/10 blur-3xl" />
-      </div>
-
-      <div className="relative mx-auto max-w-3xl px-4 text-center sm:px-6 lg:px-8">
-        <h2 className="text-3xl font-bold tracking-tight text-white sm:text-4xl lg:text-5xl">
-          Ready to Verify with Confidence?
+    <section className="lp-hero py-24 sm:py-32">
+      <div data-reveal className="mx-auto max-w-3xl px-4 text-center sm:px-6 lg:px-8">
+        <h2 className="lp-display text-4xl leading-[1.08] font-medium text-white sm:text-5xl lg:text-6xl">
+          Ready to verify with <em className="text-(--lp-gold)">confidence</em>?
         </h2>
-        <p className="mt-4 text-lg text-white/60">
-          Join thousands of candidates and organizations who trust OfferTrust to
-          keep their hiring pipeline safe.
+        <p className="mx-auto mt-6 max-w-xl text-lg leading-relaxed text-white/75">
+          Join the candidates and organisations who rely on OfferTrust to keep
+          their hiring honest.
         </p>
-        <div className="mt-10 flex flex-col justify-center gap-4 sm:flex-row">
+        <div className="mt-10 flex flex-col items-center justify-center gap-5 sm:flex-row sm:gap-8">
           <Link
             to="/register"
-            className="group inline-flex items-center justify-center gap-2 rounded-2xl bg-white px-8 py-4 text-sm font-semibold text-navy-900 shadow-xl transition-all hover:-translate-y-0.5 hover:shadow-2xl"
+            className="group inline-flex items-center justify-center gap-2.5 rounded-md bg-(--lp-paper) px-7 py-4 text-base font-semibold text-(--lp-ink) transition-all duration-300 hover:-translate-y-0.5 hover:bg-white hover:shadow-[0_16px_32px_-12px_rgb(0_0_0/0.6)]"
           >
-            Get Started Free
-            <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
+            Get started free
+            <ArrowRight className="h-4 w-4 transition-transform duration-300 group-hover:translate-x-1" />
           </Link>
           <a
             href="#features"
-            onClick={(e) => {
-              e.preventDefault();
-              document.querySelector('#features')?.scrollIntoView({ behavior: 'smooth' });
-            }}
-            className="inline-flex items-center justify-center gap-2 rounded-2xl border border-white/20 px-8 py-4 text-sm font-semibold text-white transition-all hover:-translate-y-0.5 hover:bg-white/10"
+            onClick={(e) => scrollToId(e, '#features')}
+            className="lp-link inline-flex items-center gap-1.5 pb-1 text-base font-semibold text-white"
           >
-            Learn More
+            Explore the features
+            <ArrowUpRight className="h-4 w-4" />
           </a>
         </div>
       </div>
@@ -574,16 +816,17 @@ function CTASection() {
    LANDING PAGE (ASSEMBLY)
    ═══════════════════════════════════════════════════ */
 export default function Landing() {
-  useScrollAnimate();
+  useReveal();
 
   return (
-    <>
+    <div className="lp">
       <HeroSection />
+      <PreviewSection />
       <ProblemSection />
       <FeaturesSection />
       <HowItWorksSection />
       <SecuritySection />
       <CTASection />
-    </>
+    </div>
   );
 }

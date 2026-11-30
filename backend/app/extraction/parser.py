@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import calendar
 import re
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Sequence
 
 from app.extraction.types import (
     ExtractedField,
@@ -262,6 +261,9 @@ _CTC_PROSE_RE = re.compile(
 )
 
 # Date parsing helpers
+_MONTHS_PER_YEAR = 12
+# ``(matched_token, parsed_date)``; the date is ``None`` when the token is not a real date.
+_DateMatch = tuple[str, date | None]
 _ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
 _SLASH_DATE_RE = re.compile(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\b")
 _DMY_WORD_DATE_RE = re.compile(
@@ -285,9 +287,26 @@ _AMOUNT_RE = re.compile(
     r"(?:(LPA|Lakhs?(?:\s+per\s+annum)?|Cr(?:ores?)?|K\b))?",
     re.IGNORECASE,
 )
+_INDIAN_GROUPING_RE = re.compile(r"\b\d{1,2},\d{2},\d{3}\b")
+_ZERO_AMOUNT_RE = re.compile(r"(?:nil|zero|none|₹?\s*0(?:\.0+)?)", re.IGNORECASE)
+_MONTHLY_PAY_TOKENS = ("/month", "per month", "p.m.", "monthly")
+_THOUSAND = Decimal("1000")
+_LAKH = Decimal("100000")
+_CRORE = Decimal("10000000")
+
+_OFFER_ID_TOKEN_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9\-/_.]{1,62})")
+
+# A company letterhead is only looked for in the first few short lines.
+_LETTERHEAD_SCAN_LINES = 6
+_LETTERHEAD_MAX_CHARS = 100
 
 
 def _expand_segments(pages: Sequence[PageExtraction]) -> list[ExtractedLine]:
+    """Split each line into label/value segments.
+
+    Table-like layouts put several ``Label: value`` pairs on one visual line,
+    separated by pipes, tabs or wide gaps; each becomes its own segment.
+    """
     segments: list[ExtractedLine] = []
     for page in pages:
         for line in page.lines:
@@ -307,71 +326,118 @@ def _expand_segments(pages: Sequence[PageExtraction]) -> list[ExtractedLine]:
 
 
 def _clean_captured_text(value: str) -> str:
+    """Strip label punctuation and collapse runs of whitespace."""
     cleaned = value.strip().lstrip(":-|").strip()
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     return cleaned.strip(" ;|")
 
 
 def _is_placeholder(value: str) -> bool:
+    """Return whether ``value`` is a "not available" style placeholder."""
     return value.strip().lower() in _PLACEHOLDER_VALUES
 
 
-def parse_date_value(raw: str) -> tuple[str, date | None]:
-    """Normalize a date substring if present; preserve raw token for validation."""
-    text = _clean_captured_text(raw)
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    """Return the calendar date, or ``None`` when the components are not a real date."""
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
 
+
+def _parse_iso_date(text: str) -> _DateMatch | None:
+    """Match ``YYYY-MM-DD`` (or with slashes)."""
     match = _ISO_DATE_RE.search(text)
-    if match:
-        y, m, d = int(match.group(1)), int(match.group(2)), int(match.group(3))
-        token = match.group(0)
-        try:
-            return token, date(y, m, d)
-        except ValueError:
-            return token, None
+    if not match:
+        return None
+    year, month, day = (int(group) for group in match.groups())
+    return match.group(0), _safe_date(year, month, day)
 
-    match = _DMY_WORD_DATE_RE.search(text)
-    if match:
-        day_val = int(match.group(1))
-        month_val = _MONTHS.get(match.group(2).lower())
-        year_val = int(match.group(3))
-        token = match.group(0)
-        if month_val:
-            try:
-                return token, date(year_val, month_val, day_val)
-            except ValueError:
-                return token, None
 
-    match = _MDY_WORD_DATE_RE.search(text)
-    if match:
-        month_val = _MONTHS.get(match.group(1).lower())
-        day_val = int(match.group(2))
-        year_val = int(match.group(3))
-        token = match.group(0)
-        if month_val:
-            try:
-                return token, date(year_val, month_val, day_val)
-            except ValueError:
-                return token, None
+def _parse_word_date(
+    text: str, pattern: re.Pattern[str], *, day_group: int, month_group: int
+) -> _DateMatch | None:
+    """Match a date whose month is spelled out; the year is always group 3.
 
+    An unrecognised month word yields ``None`` so later formats can still try.
+    """
+    match = pattern.search(text)
+    if not match:
+        return None
+    month = _MONTHS.get(match.group(month_group).lower())
+    if not month:
+        return None
+    return match.group(0), _safe_date(int(match.group(3)), month, int(match.group(day_group)))
+
+
+def _parse_dmy_word_date(text: str) -> _DateMatch | None:
+    """Match ``12th March 2025`` style dates."""
+    return _parse_word_date(text, _DMY_WORD_DATE_RE, day_group=1, month_group=2)
+
+
+def _parse_mdy_word_date(text: str) -> _DateMatch | None:
+    """Match ``March 12, 2025`` style dates."""
+    return _parse_word_date(text, _MDY_WORD_DATE_RE, day_group=2, month_group=1)
+
+
+def _parse_slash_date(text: str) -> _DateMatch | None:
+    """Match numeric ``DD/MM/YYYY`` dates, falling back to ``MM/DD/YYYY``.
+
+    Day-first is assumed unless only the month-first reading is possible.
+    """
     match = _SLASH_DATE_RE.search(text)
-    if match:
-        first, second, year_val = int(match.group(1)), int(match.group(2)), int(match.group(3))
-        token = match.group(0)
-        if first > 12 and 1 <= second <= 12:
-            day_val, month_val = first, second
-        elif second > 12 and 1 <= first <= 12:
-            month_val, day_val = first, second
-        else:
-            day_val, month_val = first, second
-        try:
-            last_day = calendar.monthrange(year_val, month_val)[1] if 1 <= month_val <= 12 else 0
-            if day_val > last_day or not (1 <= month_val <= 12):
-                return token, None
-            return token, date(year_val, month_val, day_val)
-        except ValueError:
-            return token, None
+    if not match:
+        return None
+    first, second, year = (int(group) for group in match.groups())
+    if second > _MONTHS_PER_YEAR and 1 <= first <= _MONTHS_PER_YEAR:
+        month, day = first, second
+    else:
+        day, month = first, second
+    return match.group(0), _safe_date(year, month, day)
 
+
+# Tried in order; the first format that matches decides the result.
+_DATE_PARSERS: tuple[Callable[[str], _DateMatch | None], ...] = (
+    _parse_iso_date,
+    _parse_dmy_word_date,
+    _parse_mdy_word_date,
+    _parse_slash_date,
+)
+
+
+def parse_date_value(raw: str) -> tuple[str, date | None]:
+    """Normalize a date substring if present; preserve raw token for validation.
+
+    Returns ``(token, parsed)``. ``parsed`` is ``None`` when a date-like token
+    was found but is not a real calendar date, or when no date was found (in
+    which case ``token`` is the cleaned input).
+    """
+    text = _clean_captured_text(raw)
+    for parser in _DATE_PARSERS:
+        result = parser(text)
+        if result is not None:
+            return result
     return text, None
+
+
+def _detect_currency(text: str) -> str | None:
+    """Return the ISO currency code signalled by a symbol, code or number grouping."""
+    for pattern, code in _CURRENCY_PATTERNS:
+        if pattern.search(text):
+            return code
+    if _INDIAN_GROUPING_RE.search(text):
+        # Indian numbering system (xx,xx,xxx) when currency glyph was dropped by PDF font/OCR.
+        return "INR"
+    return None
+
+
+def _indian_unit_multiplier(unit: str) -> Decimal | None:
+    """Return the multiplier for a lakh/crore unit, or ``None`` for any other unit."""
+    if unit.startswith(("lpa", "lakh")):
+        return _LAKH
+    if unit.startswith("cr"):
+        return _CRORE
+    return None
 
 
 def parse_money_value(
@@ -382,24 +448,12 @@ def parse_money_value(
     if not text:
         return None, None, None
 
-    currency: str | None = None
-    for pattern, code in _CURRENCY_PATTERNS:
-        if pattern.search(text):
-            currency = code
-            break
-    if currency is None and re.search(r"\b\d{1,2},\d{2},\d{3}\b", text):
-        # Indian numbering system (xx,xx,xxx) when currency glyph was dropped by PDF font/OCR.
-        currency = "INR"
-
+    currency = _detect_currency(text)
+    # Amounts are annual unless the text explicitly says they are monthly.
     lowered = text.lower()
-    if any(tok in lowered for tok in ("/month", "per month", "p.m.", "monthly")):
-        pay_period = "monthly"
-    elif any(tok in lowered for tok in ("/year", "/annum", "per annum", "p.a.", "lpa", "annual", "yr")):
-        pay_period = "annual"
-    else:
-        pay_period = "annual"
+    pay_period = "monthly" if any(tok in lowered for tok in _MONTHLY_PAY_TOKENS) else "annual"
 
-    if allow_zero and re.fullmatch(r"(?:nil|zero|none|₹?\s*0(?:\.0+)?)", text, re.IGNORECASE):
+    if allow_zero and _ZERO_AMOUNT_RE.fullmatch(text):
         return Decimal("0.00"), currency or "INR", pay_period
 
     match = _AMOUNT_RE.search(text)
@@ -414,29 +468,29 @@ def parse_money_value(
     except InvalidOperation:
         return None, currency, pay_period
 
-    if unit.startswith("lpa") or unit.startswith("lakh"):
-        amount *= Decimal("100000")
-        currency = currency or "INR"
-        pay_period = "annual"
-    elif unit.startswith("cr"):
-        amount *= Decimal("10000000")
+    indian_multiplier = _indian_unit_multiplier(unit)
+    if indian_multiplier is not None:
+        # Lakh and crore are Indian annual-package units.
+        amount *= indian_multiplier
         currency = currency or "INR"
         pay_period = "annual"
     elif unit == "k":
-        amount *= Decimal("1000")
+        amount *= _THOUSAND
 
     return amount.quantize(Decimal("0.01")), currency, pay_period
 
 
 def _parse_offer_id_token(raw: str) -> str:
+    """Pull the reference-code token out of a captured offer ID value."""
     text = _clean_captured_text(raw)
-    match = re.search(r"([A-Za-z0-9][A-Za-z0-9\-/_.]{1,62})", text)
+    match = _OFFER_ID_TOKEN_RE.search(text)
     if not match:
         return text
     return match.group(1).strip(".,;")
 
 
 def _build_field(field_name: str, raw_value: str, line: ExtractedLine) -> ExtractedField:
+    """Create an ``ExtractedField`` with the normalization appropriate to its type."""
     raw_clean = _clean_captured_text(raw_value)
     if field_name in {"offer_issue_date", "joining_date"}:
         token, parsed_date = parse_date_value(raw_clean)
@@ -464,80 +518,176 @@ def _build_field(field_name: str, raw_value: str, line: ExtractedLine) -> Extrac
             page_number=line.page_number,
         )
 
-    if field_name == "offer_id":
-        normalized_id = _parse_offer_id_token(raw_clean)
-        return ExtractedField(
-            name=field_name,
-            raw_value=raw_clean,
-            normalized_value=normalized_id,
-            confidence=line.confidence,
-            source=line.source,
-            page_number=line.page_number,
-        )
-
+    normalized = _parse_offer_id_token(raw_clean) if field_name == "offer_id" else raw_clean
     return ExtractedField(
         name=field_name,
         raw_value=raw_clean,
-        normalized_value=raw_clean,
+        normalized_value=normalized,
         confidence=line.confidence,
         source=line.source,
         page_number=line.page_number,
     )
 
 
+def _capture_label_value(
+    pattern: re.Pattern[str], segments: Sequence[ExtractedLine], idx: int
+) -> tuple[str, ExtractedLine] | None:
+    """Return ``(value, source_line)`` when ``pattern`` labels a value at ``idx``.
+
+    If the label has no value on its own line, the next line on the same page
+    is used, unless that line is itself another field label.
+    """
+    line = segments[idx]
+    match = pattern.search(line.text)
+    if not match:
+        return None
+    value = _clean_captured_text(match.group(1))
+    if value:
+        return value, line
+
+    if idx + 1 < len(segments):
+        next_line = segments[idx + 1]
+        if next_line.page_number == line.page_number and not _ALL_HEADER_LABEL_RE.match(
+            next_line.text
+        ):
+            value = _clean_captured_text(next_line.text)
+            if value:
+                return value, next_line
+    return None
+
+
+def _field_from_label(field_name: str, value: str, line: ExtractedLine) -> ExtractedField:
+    """Build the field for a labelled value, keeping placeholders un-normalized.
+
+    An explicit placeholder ("TBD", "N/A") is preserved with
+    ``normalized_value=None`` so the validator can report it. "Nil"/"Zero"
+    variable compensation is a real value and is parsed normally.
+    """
+    is_zero_variable = field_name == "variable_compensation" and value.strip().lower() in {
+        "nil",
+        "zero",
+    }
+    if _is_placeholder(value) and not is_zero_variable:
+        return ExtractedField(
+            name=field_name,
+            raw_value=value,
+            normalized_value=None,
+            confidence=line.confidence,
+            source=line.source,
+            page_number=line.page_number,
+        )
+    return _build_field(field_name, value, line)
+
+
+def _labelled_field_at(
+    segments: Sequence[ExtractedLine], idx: int, already_extracted: Mapping[str, ExtractedField]
+) -> ExtractedField | None:
+    """Return the first not-yet-extracted field labelled on line ``idx``, if any."""
+    for field_name in _PARSE_FIELD_ORDER:
+        if field_name in already_extracted:
+            continue
+        for pattern in _LABEL_PATTERNS[field_name]:
+            captured = _capture_label_value(pattern, segments, idx)
+            if captured is not None:
+                value, source_line = captured
+                return _field_from_label(field_name, value, source_line)
+    return None
+
+
+def _first_prose_field(
+    field_name: str,
+    pattern: re.Pattern[str],
+    segments: Sequence[ExtractedLine],
+    *,
+    require_normalized: bool = False,
+) -> ExtractedField | None:
+    """Build ``field_name`` from the first line whose prose matches ``pattern``.
+
+    With ``require_normalized`` a match whose value cannot be normalized is
+    skipped and the search continues on later lines.
+    """
+    for line in segments:
+        match = pattern.search(line.text)
+        if not match:
+            continue
+        field = _build_field(field_name, match.group(1), line)
+        if not require_normalized or field.normalized_value is not None:
+            return field
+    return None
+
+
+def _fallback_candidate_name(segments: Sequence[ExtractedLine]) -> ExtractedField | None:
+    """Take the candidate name from a "Dear <Name>," salutation."""
+    for line in segments:
+        salutation = _SALUTATION_RE.match(line.text)
+        if salutation:
+            name = _clean_captured_text(salutation.group(1))
+            if name.lower() not in _GENERIC_SALUTATIONS:
+                return _build_field("candidate_name", name, line)
+    return None
+
+
+def _fallback_company_name(segments: Sequence[ExtractedLine]) -> ExtractedField | None:
+    """Take the company from welcome prose, else from a letterhead line."""
+    field = _first_prose_field("company_name", _COMPANY_PROSE_RE, segments)
+    if field is not None:
+        return field
+    for line in segments[:_LETTERHEAD_SCAN_LINES]:
+        if (
+            not _ALL_HEADER_LABEL_RE.match(line.text)
+            and _COMPANY_SUFFIX_RE.search(line.text)
+            and len(line.text) <= _LETTERHEAD_MAX_CHARS
+        ):
+            return _build_field("company_name", line.text, line)
+    return None
+
+
+def _fallback_job_role(segments: Sequence[ExtractedLine]) -> ExtractedField | None:
+    """Take the role from prose such as "the position of <Role>"."""
+    return _first_prose_field("job_role", _ROLE_PROSE_RE, segments)
+
+
+def _fallback_ctc(segments: Sequence[ExtractedLine]) -> ExtractedField | None:
+    """Take the CTC from prose, accepting only a parseable amount."""
+    return _first_prose_field("ctc", _CTC_PROSE_RE, segments, require_normalized=True)
+
+
+def _fallback_joining_date(segments: Sequence[ExtractedLine]) -> ExtractedField | None:
+    """Take the joining date from prose, accepting only a real calendar date."""
+    return _first_prose_field(
+        "joining_date", _JOINING_PROSE_RE, segments, require_normalized=True
+    )
+
+
+_FALLBACK_FINDERS: tuple[
+    tuple[str, Callable[[Sequence[ExtractedLine]], ExtractedField | None]], ...
+] = (
+    ("candidate_name", _fallback_candidate_name),
+    ("company_name", _fallback_company_name),
+    ("job_role", _fallback_job_role),
+    ("ctc", _fallback_ctc),
+    ("joining_date", _fallback_joining_date),
+)
+
+
 class OfferFieldParser:
     """Extracts the 9 OfferTrust offer fields from embedded or OCR'd pages."""
 
     def parse(self, pages: Sequence[PageExtraction]) -> dict[str, ExtractedField]:
+        """Return the offer fields found in ``pages``, keyed by field name.
+
+        Explicitly labelled values win; prose and letterhead heuristics only
+        fill fields that no label provided. Absent fields are simply omitted.
+        """
         segments = _expand_segments(pages)
         extracted: dict[str, ExtractedField] = {}
 
         # Tier 1: explicit labelled fields (with next-line continuation support).
-        for idx, line in enumerate(segments):
-            matched_line = False
-            for field_name in _PARSE_FIELD_ORDER:
-                if field_name in extracted:
-                    continue
-                for pattern in _LABEL_PATTERNS[field_name]:
-                    match = pattern.search(line.text)
-                    if not match:
-                        continue
-                    candidate_val = _clean_captured_text(match.group(1))
-                    target_line = line
-
-                    if not candidate_val and idx + 1 < len(segments):
-                        next_line = segments[idx + 1]
-                        if (
-                            next_line.page_number == line.page_number
-                            and not _ALL_HEADER_LABEL_RE.match(next_line.text)
-                        ):
-                            candidate_val = _clean_captured_text(next_line.text)
-                            target_line = next_line
-
-                    if not candidate_val:
-                        continue
-
-                    if _is_placeholder(candidate_val) and not (
-                        field_name == "variable_compensation"
-                        and candidate_val.strip().lower() in {"nil", "zero"}
-                    ):
-                        # Preserve explicit placeholder as normalized_value=None for validator visibility
-                        extracted[field_name] = ExtractedField(
-                            name=field_name,
-                            raw_value=candidate_val,
-                            normalized_value=None,
-                            confidence=target_line.confidence,
-                            source=target_line.source,
-                            page_number=target_line.page_number,
-                        )
-                    else:
-                        extracted[field_name] = _build_field(
-                            field_name, candidate_val, target_line
-                        )
-                    matched_line = True
-                    break
-                if matched_line:
-                    break
+        # Each line contributes at most one field.
+        for idx in range(len(segments)):
+            field = _labelled_field_at(segments, idx, extracted)
+            if field is not None:
+                extracted[field.name] = field
 
         # Tier 2: contextual / letterhead / prose fallback for unlabelled documents.
         self._apply_fallbacks(segments, extracted)
@@ -548,54 +698,10 @@ class OfferFieldParser:
         segments: Sequence[ExtractedLine],
         extracted: dict[str, ExtractedField],
     ) -> None:
-        if "candidate_name" not in extracted:
-            for line in segments:
-                sal = _SALUTATION_RE.match(line.text)
-                if sal:
-                    name = _clean_captured_text(sal.group(1))
-                    if name.lower() not in _GENERIC_SALUTATIONS:
-                        extracted["candidate_name"] = _build_field("candidate_name", name, line)
-                        break
-
-        if "company_name" not in extracted:
-            for line in segments:
-                m = _COMPANY_PROSE_RE.search(line.text)
-                if m:
-                    extracted["company_name"] = _build_field("company_name", m.group(1), line)
-                    break
-            if "company_name" not in extracted:
-                for line in segments[:6]:
-                    if (
-                        not _ALL_HEADER_LABEL_RE.match(line.text)
-                        and _COMPANY_SUFFIX_RE.search(line.text)
-                        and len(line.text) <= 100
-                    ):
-                        extracted["company_name"] = _build_field(
-                            "company_name", line.text, line
-                        )
-                        break
-
-        if "job_role" not in extracted:
-            for line in segments:
-                m = _ROLE_PROSE_RE.search(line.text)
-                if m:
-                    extracted["job_role"] = _build_field("job_role", m.group(1), line)
-                    break
-
-        if "ctc" not in extracted:
-            for line in segments:
-                m = _CTC_PROSE_RE.search(line.text)
-                if m:
-                    field = _build_field("ctc", m.group(1), line)
-                    if field.normalized_value is not None:
-                        extracted["ctc"] = field
-                        break
-
-        if "joining_date" not in extracted:
-            for line in segments:
-                m = _JOINING_PROSE_RE.search(line.text)
-                if m:
-                    field = _build_field("joining_date", m.group(1), line)
-                    if field.normalized_value is not None:
-                        extracted["joining_date"] = field
-                        break
+        """Fill fields still missing from ``extracted`` using prose heuristics."""
+        for field_name, finder in _FALLBACK_FINDERS:
+            if field_name in extracted:
+                continue
+            field = finder(segments)
+            if field is not None:
+                extracted[field_name] = field

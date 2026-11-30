@@ -50,8 +50,25 @@ _FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 
+# Embedded text shorter than this is treated as a scanned page and sent to OCR.
+_MIN_EMBEDDED_TEXT_CHARS = 20
+_OCR_FALLBACK_DPI = 200
+_CONFIDENCE_DECIMALS = 4
+
+# Characters whose ``top`` falls in the same bucket (in PDF points) share a line.
+_LINE_BUCKET_POINTS = 3
+_FONT_SAMPLE_CHARS = 80
+# A page with at least this many distinct left margins is flagged as misaligned.
+_MIN_DISTINCT_MARGINS = 5
+
+
 @dataclass(frozen=True)
 class ExtractedDoc:
+    """Text, labelled fields and layout signals extracted from one PDF.
+
+    ``error`` is set, and ``source`` is ``"error"``, when extraction failed.
+    """
+
     text: str
     paragraphs: list[str]
     source: str  # "pdfplumber", "pytesseract", or "error"
@@ -61,9 +78,25 @@ class ExtractedDoc:
     error: str | None = None
 
 
+def _error_doc(
+    message: str, layout_signals: list[dict[str, Any]] | None = None
+) -> ExtractedDoc:
+    """Build the result for a document that could not be read."""
+    return ExtractedDoc(
+        text="",
+        paragraphs=[],
+        source="error",
+        ocr_confidence=None,
+        fields={},
+        layout_signals=layout_signals if layout_signals is not None else [],
+        error=message,
+    )
+
+
 def _extract_fields_from_lines(
     lines: list[str], *, confidence: float | None
 ) -> dict[str, dict[str, Any]]:
+    """Return the first ``Label: value`` match for each known field."""
     found: dict[str, dict[str, Any]] = {}
     for line in lines:
         stripped = line.strip()
@@ -92,14 +125,15 @@ def _analyze_pdfplumber_layout(page: Any, page_num: int) -> list[dict[str, Any]]
     for ch in chars:
         if not str(ch.get("text", "")).strip():
             continue
-        y_bucket = round(float(ch.get("top", 0.0)) / 3.0) * 3
+        y_bucket = round(float(ch.get("top", 0.0)) / _LINE_BUCKET_POINTS) * _LINE_BUCKET_POINTS
         lines_by_y[y_bucket].append(ch)
 
     left_margins: list[float] = []
-    for y_bucket, row_chars in sorted(lines_by_y.items()):
+    for y_bucket in sorted(lines_by_y):
+        row_chars = lines_by_y[y_bucket]
         fonts = {ch.get("fontname") for ch in row_chars if ch.get("fontname")}
         if len(fonts) > 1:
-            sample = "".join(ch.get("text", "") for ch in row_chars)[:80]
+            sample = "".join(ch.get("text", "") for ch in row_chars)[:_FONT_SAMPLE_CHARS]
             signals.append(
                 {
                     "type": "multiple_fonts_in_line",
@@ -110,23 +144,31 @@ def _analyze_pdfplumber_layout(page: Any, page_num: int) -> list[dict[str, Any]]
         min_x = min(float(ch.get("x0", 0.0)) for ch in row_chars)
         left_margins.append(round(min_x, 1))
 
-    if len(set(left_margins)) >= 5:
+    distinct_margins = len(set(left_margins))
+    if distinct_margins >= _MIN_DISTINCT_MARGINS:
         signals.append(
             {
                 "type": "inconsistent_alignment",
                 "page": page_num,
-                "detail": f"Detected {len(set(left_margins))} distinct left-margin offsets on page {page_num}.",
+                "detail": (
+                    f"Detected {distinct_margins} distinct left-margin offsets "
+                    f"on page {page_num}."
+                ),
             }
         )
     return signals
 
 
 def _ocr_fallback(path: Path) -> tuple[str, float | None, str | None]:
+    """OCR a scanned PDF with pytesseract.
+
+    Returns ``(text, average_confidence, error)``; ``error`` is ``None`` on success.
+    """
     if convert_from_path is None or pytesseract is None or TesseractOutput is None:
         return "", None, "pytesseract or pdf2image not installed"
     try:
-        images = convert_from_path(str(path), dpi=200)
-    except Exception as exc:  # noqa: BLE001
+        images = convert_from_path(str(path), dpi=_OCR_FALLBACK_DPI)
+    except Exception as exc:  # noqa: BLE001 - Poppler failures surface as many types
         return "", None, f"pdf2image failed (poppler required): {exc}"
 
     texts: list[str] = []
@@ -137,16 +179,17 @@ def _ocr_fallback(path: Path) -> tuple[str, float | None, str | None]:
             words = [w for w in data.get("text", []) if str(w).strip()]
             texts.append(" ".join(words))
             for raw_conf in data.get("conf", []):
+                # Tesseract reports 0-100, or -1 for boxes that are not words.
                 try:
-                    c = float(raw_conf)
-                    if c >= 0:
-                        confs.append(c / 100.0)
+                    conf = float(raw_conf)
                 except (TypeError, ValueError):
                     continue
-    except Exception as exc:  # noqa: BLE001
+                if conf >= 0:
+                    confs.append(conf / 100.0)
+    except Exception as exc:  # noqa: BLE001 - Tesseract failures surface as many types
         return "", None, f"pytesseract failed (tesseract binary required): {exc}"
 
-    avg_conf = round(sum(confs) / len(confs), 4) if confs else None
+    avg_conf = round(sum(confs) / len(confs), _CONFIDENCE_DECIMALS) if confs else None
     return "\n".join(texts), avg_conf, None
 
 
@@ -154,14 +197,7 @@ def extract_document(file_path: str | Path) -> ExtractedDoc:
     """Extract text, fields, confidence, and layout signals from a PDF."""
     path = Path(file_path)
     if not path.is_file():
-        return ExtractedDoc(
-            text="",
-            paragraphs=[],
-            source="error",
-            ocr_confidence=None,
-            fields={},
-            error=f"File not found: {path}",
-        )
+        return _error_doc(f"File not found: {path}")
 
     try:
         pages_text: list[str] = []
@@ -172,18 +208,11 @@ def extract_document(file_path: str | Path) -> ExtractedDoc:
                 if txt:
                     pages_text.append(txt)
                 layout_signals.extend(_analyze_pdfplumber_layout(page, idx))
-    except Exception as exc:  # noqa: BLE001
-        return ExtractedDoc(
-            text="",
-            paragraphs=[],
-            source="error",
-            ocr_confidence=None,
-            fields={},
-            error=f"Corrupted or unreadable PDF: {exc}",
-        )
+    except Exception as exc:  # noqa: BLE001 - pdfplumber raises many types on bad input
+        return _error_doc(f"Corrupted or unreadable PDF: {exc}")
 
     combined_text = "\n\n".join(pages_text).strip()
-    if len(combined_text) >= 20:
+    if len(combined_text) >= _MIN_EMBEDDED_TEXT_CHARS:
         lines = [ln for ln in combined_text.splitlines() if ln.strip()]
         return ExtractedDoc(
             text=combined_text,
@@ -196,15 +225,7 @@ def extract_document(file_path: str | Path) -> ExtractedDoc:
 
     ocr_text, ocr_conf, ocr_err = _ocr_fallback(path)
     if ocr_err:
-        return ExtractedDoc(
-            text="",
-            paragraphs=[],
-            source="error",
-            ocr_confidence=None,
-            fields={},
-            layout_signals=layout_signals,
-            error=ocr_err,
-        )
+        return _error_doc(ocr_err, layout_signals)
 
     lines = [ln for ln in ocr_text.splitlines() if ln.strip()]
     return ExtractedDoc(

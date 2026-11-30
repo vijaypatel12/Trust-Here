@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import uuid
 
-from flask import Blueprint, jsonify, send_file
+from flask import Blueprint, Response, jsonify, send_file
 
+from app.modules._validation import json_body
 from app.modules.fraud import service
-from app.modules.fraud.validators import (
-    json_body,
-    validate_evidence_upload,
-    validate_report_create,
-)
+from app.modules.fraud.validators import validate_evidence_upload, validate_report_create
 from app.security.rbac import ADMIN_ROLE, current_user, require_roles
 
 bp = Blueprint("fraud_reports", __name__)
@@ -19,7 +16,7 @@ bp = Blueprint("fraud_reports", __name__)
 
 @bp.post("")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def submit_report():
+def submit_report() -> tuple[Response, int]:
     """File a fraud report. Filing a report never auto-blacklists any party."""
     user = current_user()
     payload = validate_report_create(json_body())
@@ -40,7 +37,7 @@ def submit_report():
 
 @bp.get("/mine")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def list_my_reports():
+def list_my_reports() -> Response:
     """List fraud reports filed by the authenticated user with coarse status."""
     user = current_user()
     rows = service.list_reports_for_reporter(user)
@@ -56,7 +53,7 @@ def list_my_reports():
 
 @bp.get("/<uuid:report_id>")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def get_report(report_id: uuid.UUID):
+def get_report(report_id: uuid.UUID) -> Response:
     """Read a fraud report; private admin findings are stripped for reporters."""
     user = current_user()
     report, is_admin = service.get_report_with_access(report_id, user)
@@ -70,7 +67,7 @@ def get_report(report_id: uuid.UUID):
 
 @bp.post("/<uuid:report_id>/evidence")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def upload_evidence(report_id: uuid.UUID):
+def upload_evidence(report_id: uuid.UUID) -> tuple[Response, int]:
     """Attach a PDF, PNG, or JPEG evidence document stored privately outside web root."""
     user = current_user()
     file_storage, safe_name, ext, mime_type, description = validate_evidence_upload()
@@ -88,7 +85,7 @@ def upload_evidence(report_id: uuid.UUID):
 
 @bp.get("/<uuid:report_id>/evidence/<uuid:evidence_id>/download")
 @require_roles("candidate", "hr", "company_admin", ADMIN_ROLE)
-def download_evidence(report_id: uuid.UUID, evidence_id: uuid.UUID):
+def download_evidence(report_id: uuid.UUID, evidence_id: uuid.UUID) -> Response:
     """Stream supporting evidence to the reporter or an administrator."""
     user = current_user()
     evidence, stream = service.open_evidence_stream(

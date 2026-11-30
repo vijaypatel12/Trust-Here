@@ -11,17 +11,19 @@ consent and offer ids return ``404`` so neither cannot be discovered by guessing
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import Any
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from app.errors import APIError
 from app.extensions import db
 from app.models.consent import CONSENT_PURPOSES, ConsentRequest
 from app.models.identity import Company, User
+from app.modules._time import iso
+from app.modules._validation import json_body
 from app.modules.consent import service
 from app.modules.consent.validators import (
-    json_body,
     optional_json_body,
     validate_decision,
     validate_grant,
@@ -38,11 +40,8 @@ MEMBER_ROLES = ("hr", "company_admin")
 # --------------------------------------------------------------------------- #
 # Serialization
 # --------------------------------------------------------------------------- #
-def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
-
-
 def _member_display_name(user: User | None) -> str | None:
+    """Return the name to show for a user: profile name, falling back to the email."""
     if user is None:
         return None
     profile = getattr(user, "hr_profile", None)
@@ -53,7 +52,8 @@ def _member_display_name(user: User | None) -> str | None:
     return user.email
 
 
-def _serialize(consent: ConsentRequest) -> dict:
+def _serialize(consent: ConsentRequest) -> dict[str, Any]:
+    """Return the JSON-ready representation of a consent, never including compensation."""
     company = consent.grantee_company
     grantee = consent.grantee_user
     offer = consent.offer
@@ -76,13 +76,14 @@ def _serialize(consent: ConsentRequest) -> dict:
         "purpose": consent.purpose,
         "field_scope": list(consent.field_scope or []),
         "status": consent.status,
-        "expires_at": _iso(consent.expires_at),
-        "decided_at": _iso(consent.decided_at),
-        "created_at": _iso(consent.created_at),
+        "expires_at": iso(consent.expires_at),
+        "decided_at": iso(consent.decided_at),
+        "created_at": iso(consent.created_at),
     }
 
 
 def _member_company_or_403(user: User) -> Company:
+    """Return the company the caller actively represents, or raise a 403."""
     company = service.member_company(user)
     if company is None:
         raise APIError(
@@ -94,6 +95,7 @@ def _member_company_or_403(user: User) -> Company:
 
 
 def _purpose_query() -> str:
+    """Return the mandatory ``purpose`` query parameter, validated against the known set."""
     purpose = request.args.get("purpose")
     if purpose not in CONSENT_PURPOSES:
         raise APIError(
@@ -110,7 +112,8 @@ def _purpose_query() -> str:
 # --------------------------------------------------------------------------- #
 @bp.post("")
 @require_roles("candidate")
-def grant_consent():
+def grant_consent() -> tuple[Response, int]:
+    """Let a candidate grant a company (optionally one member) scoped access directly."""
     user = current_user()
     payload = validate_grant(json_body())
 
@@ -149,7 +152,8 @@ def grant_consent():
 
 @bp.get("")
 @require_roles("candidate")
-def list_own_consents():
+def list_own_consents() -> Response:
+    """List every consent that concerns the candidate, newest first."""
     user = current_user()
     rows = db.session.execute(
         db.select(ConsentRequest)
@@ -161,7 +165,8 @@ def list_own_consents():
 
 @bp.post("/<uuid:consent_id>/decision")
 @require_roles("candidate")
-def decide_consent(consent_id: uuid.UUID):
+def decide_consent(consent_id: uuid.UUID) -> Response:
+    """Let the candidate approve or reject a pending consent request."""
     user = current_user()
     payload = validate_decision(json_body())
 
@@ -180,7 +185,8 @@ def decide_consent(consent_id: uuid.UUID):
 
 @bp.post("/<uuid:consent_id>/revoke")
 @require_roles("candidate")
-def revoke_consent(consent_id: uuid.UUID):
+def revoke_consent(consent_id: uuid.UUID) -> tuple[str, int]:
+    """Let the candidate revoke a granted or pending consent; responds ``204``."""
     user = current_user()
     payload = validate_revocation(optional_json_body())
 
@@ -197,7 +203,8 @@ def revoke_consent(consent_id: uuid.UUID):
 # --------------------------------------------------------------------------- #
 @bp.post("/requests")
 @require_roles(*MEMBER_ROLES)
-def request_consent():
+def request_consent() -> tuple[Response, int]:
+    """Let an active company member request scoped access from a candidate."""
     user = current_user()
     payload = validate_request(json_body())
     company = _member_company_or_403(user)
@@ -216,11 +223,12 @@ def request_consent():
 
 @bp.get("/received")
 @require_roles(*MEMBER_ROLES)
-def list_received_consents():
+def list_received_consents() -> Response:
+    """List the caller's company's granted, unexpired consents, soonest expiry first."""
     user = current_user()
     company = _member_company_or_403(user)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     rows = db.session.execute(
         db.select(ConsentRequest)
         .where(
@@ -235,7 +243,8 @@ def list_received_consents():
 
 @bp.get("/compensation/<uuid:offer_id>")
 @require_roles(*MEMBER_ROLES)
-def read_compensation(offer_id: uuid.UUID):
+def read_compensation(offer_id: uuid.UUID) -> Response:
+    """Return the compensation fields an active consent authorises for one offer."""
     user = current_user()
     company = _member_company_or_403(user)
     purpose = _purpose_query()

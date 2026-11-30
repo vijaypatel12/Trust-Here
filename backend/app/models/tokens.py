@@ -1,3 +1,5 @@
+"""Refresh-token and access-token revocation models."""
+
 import uuid
 from datetime import datetime
 

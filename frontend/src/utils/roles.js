@@ -1,6 +1,6 @@
 /**
  * @fileoverview Role definitions, labels, home routes, and navigation items
- * for the PromptWars frontend application.
+ * for the OfferTrust frontend application.
  */
 
 import {
@@ -36,10 +36,10 @@ export const ROLES = Object.freeze({
  * @type {Readonly<Record<string, string>>}
  */
 export const ROLE_LABELS = Object.freeze({
-  candidate: 'Candidate',
-  hr: 'HR Professional',
-  company: 'Company',
-  admin: 'Admin',
+  [ROLES.CANDIDATE]: 'Candidate',
+  [ROLES.HR]: 'HR Professional',
+  [ROLES.COMPANY]: 'Company',
+  [ROLES.ADMIN]: 'Admin',
 });
 
 /**
@@ -48,13 +48,13 @@ export const ROLE_LABELS = Object.freeze({
  * @type {Readonly<Record<string, string>>}
  */
 export const ROLE_HOME_PATHS = Object.freeze({
-  candidate: '/candidate/dashboard',
-  hr: '/hr/dashboard',
-  company: '/company/dashboard',
-  admin: '/admin/dashboard',
+  [ROLES.CANDIDATE]: '/candidate/dashboard',
+  [ROLES.HR]: '/hr/dashboard',
+  [ROLES.COMPANY]: '/company/dashboard',
+  [ROLES.ADMIN]: '/admin/dashboard',
 });
 
-const DEFAULT_HOME_PATH = ROLE_HOME_PATHS.candidate;
+const DEFAULT_HOME_PATH = ROLE_HOME_PATHS[ROLES.CANDIDATE];
 const DEFAULT_ROLE_LABEL = 'User';
 
 /**

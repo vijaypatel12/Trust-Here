@@ -28,16 +28,18 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
-from sqlalchemy import func, or_
+from sqlalchemy import Row, func, or_
 
 from app.errors import APIError
 from app.extensions import db
 from app.models.fraud import BlacklistRecord
 from app.models.identity import Company, HRProfile
 from app.models.offers import Offer, OfferVerification
-from app.models.verification import IssuerConfirmation
+from app.models.verification import IssuerConfirmation, VerificationSignal
 from app.storage import get_document_store
 
 PIPELINE_VERSION = "metadata-signals-v1"
@@ -69,15 +71,23 @@ _OVERRIDABLE_PRECONDITION = REASON_NEAR_DUPLICATE
 MAX_METADATA_CANDIDATES = 50
 _STREAM_CHUNK = 256 * 1024
 
+# Template similarity compares the company name and the role title, and both
+# must agree; the score is expressed against the three identity fields a full
+# metadata match would cover (company, role and candidate).
+_NEAR_MATCH_MIN_FIELDS = 2
+_NEAR_MATCH_FIELD_TOTAL = 3
+
+_COMPENSATION_COLUMNS = ("currency", "base_amount", "bonus_amount", "pay_period")
+
 
 @dataclass
 class SignalResult:
     """In-memory result of one signals run."""
 
-    exact_hash_matches: list = field(default_factory=list)
-    similarity_matches: list = field(default_factory=list)
-    suspicious_flags: list = field(default_factory=list)
-    reasons: list = field(default_factory=list)
+    exact_hash_matches: list[str] = field(default_factory=list)
+    similarity_matches: list[dict[str, Any]] = field(default_factory=list)
+    suspicious_flags: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
     issuer_confirmed: bool = False
     hash_recheck_ok: bool = False
     pipeline_version: str = PIPELINE_VERSION
@@ -86,7 +96,8 @@ class SignalResult:
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
-def _norm(value) -> str | None:
+def normalize_text(value: object) -> str | None:
+    """Return ``value`` stripped and lower-cased, or ``None`` if it is not real text."""
     if not isinstance(value, str):
         return None
     cleaned = value.strip().lower()
@@ -94,6 +105,7 @@ def _norm(value) -> str | None:
 
 
 def _dedupe(values: list[str]) -> list[str]:
+    """Return ``values`` without repeats, keeping first-seen order."""
     seen: set[str] = set()
     ordered: list[str] = []
     for value in values:
@@ -104,7 +116,7 @@ def _dedupe(values: list[str]) -> list[str]:
 
 
 def verification_status(offer: Offer) -> str | None:
-    """The offer's current verification status: its latest history row."""
+    """Return the offer's current verification status: its latest history row."""
     return db.session.scalar(
         db.select(OfferVerification.status)
         .where(OfferVerification.offer_id == offer.id)
@@ -127,10 +139,7 @@ def verify_stored_object(offer: Offer) -> bool:
     digest = hashlib.sha256()
     size = 0
     try:
-        while True:
-            chunk = stream.read(_STREAM_CHUNK)
-            if not chunk:
-                break
+        while chunk := stream.read(_STREAM_CHUNK):
             size += len(chunk)
             digest.update(chunk)
     finally:
@@ -139,6 +148,7 @@ def verify_stored_object(offer: Offer) -> bool:
 
 
 def _issuer_confirmed(offer: Offer) -> bool:
+    """Return whether the issuer's most recent answer about the offer is ``confirmed``."""
     latest = db.session.scalar(
         db.select(IssuerConfirmation.result)
         .where(IssuerConfirmation.offer_id == offer.id)
@@ -150,19 +160,21 @@ def _issuer_confirmed(offer: Offer) -> bool:
     return latest == "confirmed"
 
 
-def _compensation_row(offer: Offer):
+def _compensation_row(offer_id: uuid.UUID | str) -> Row:
+    """Load only the comparable compensation columns of one offer."""
     return db.session.execute(
         db.select(
             Offer.currency,
             Offer.base_amount,
             Offer.bonus_amount,
             Offer.pay_period,
-        ).where(Offer.id == offer.id)
+        ).where(Offer.id == offer_id)
     ).one()
 
 
-def _compensation_differs(left, right) -> bool:
-    for column in ("currency", "base_amount", "bonus_amount", "pay_period"):
+def _compensation_differs(left: Row, right: Row) -> bool:
+    """Return whether any compensation column is set on both rows but unequal."""
+    for column in _COMPENSATION_COLUMNS:
         a = getattr(left, column)
         b = getattr(right, column)
         if a is not None and b is not None and a != b:
@@ -178,8 +190,8 @@ def find_exact_duplicates(
     *,
     exclude_offer_id: uuid.UUID | None = None,
     limit: int = MAX_METADATA_CANDIDATES,
-) -> list[dict]:
-    """Other offers whose stored bytes share ``sha256``.
+) -> list[dict[str, Any]]:
+    """Return the other offers whose stored bytes share ``sha256``.
 
     This is the single exact-duplicate lookup used across the platform: the
     signals engine and the duplicate-detection API both call it. It is
@@ -205,8 +217,8 @@ def find_exact_duplicates(
     ]
 
 
-def _exact_matches(offer: Offer) -> list[dict]:
-    """Offers whose stored bytes share this offer's SHA-256."""
+def _exact_matches(offer: Offer) -> list[dict[str, Any]]:
+    """Return the offers whose stored bytes share this offer's SHA-256."""
     return find_exact_duplicates(offer.sha256, exclude_offer_id=offer.id)
 
 
@@ -214,7 +226,7 @@ def detect_exact_duplicates(
     sha256: str,
     *,
     exclude_offer_id: uuid.UUID | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Return a structured exact-duplicate detection result for a hash.
 
     The result states whether the document is an exact duplicate and how many
@@ -230,12 +242,12 @@ def detect_exact_duplicates(
     }
 
 
-def _metadata_candidates(offer: Offer):
-    """Other offers that share a company identity with this one."""
+def _metadata_candidates(offer: Offer) -> Sequence[Row]:
+    """Return the other offers that share a company identity with this one."""
     conditions = []
     if offer.company_id is not None:
         conditions.append(Offer.company_id == offer.company_id)
-    declared = _norm(offer.declared_company_name)
+    declared = normalize_text(offer.declared_company_name)
     if declared is not None:
         conditions.append(
             func.lower(func.trim(Offer.declared_company_name)) == declared
@@ -254,31 +266,30 @@ def _metadata_candidates(offer: Offer):
     ).all()
 
 
-def _near_matches(offer: Offer, candidates) -> list[dict]:
-    """Same company and same role but different bytes: a shared template.
+def _near_matches(offer: Offer, candidates: Sequence[Row]) -> list[dict[str, Any]]:
+    """Return candidates with the same company and role but different bytes.
 
-    This is deliberately *only* a signal. Two genuine offers to two candidates
-    from one company look exactly like this.
+    That combination is a shared template. It is deliberately *only* a signal:
+    two genuine offers to two candidates from one company look exactly like this.
     """
-    target_company = _norm(offer.declared_company_name)
-    target_role = _norm(offer.role_title)
-    matches: list[dict] = []
+    target_company = normalize_text(offer.declared_company_name)
+    target_role = normalize_text(offer.role_title)
+    matches: list[dict[str, Any]] = []
     for row in candidates:
         if row.sha256 == offer.sha256:
             continue  # exact duplicates are handled separately
         matched_on = []
-        if target_company is not None and target_company == _norm(
-            row.declared_company_name
-        ):
+        row_company = normalize_text(row.declared_company_name)
+        if target_company is not None and target_company == row_company:
             matched_on.append("declared_company_name")
-        if target_role is not None and target_role == _norm(row.role_title):
+        if target_role is not None and target_role == normalize_text(row.role_title):
             matched_on.append("role_title")
-        if len(matched_on) < 2:
+        if len(matched_on) < _NEAR_MATCH_MIN_FIELDS:
             continue
         matches.append(
             {
                 "offer_id": str(row.id),
-                "score": round(len(matched_on) / 3, 4),
+                "score": round(len(matched_on) / _NEAR_MATCH_FIELD_TOTAL, 4),
                 "matched_on": matched_on,
             }
         )
@@ -288,66 +299,75 @@ def _near_matches(offer: Offer, candidates) -> list[dict]:
 # --------------------------------------------------------------------------- #
 # Suspicious-document flags
 # --------------------------------------------------------------------------- #
-def _suspicious_flags(
-    offer: Offer,
-    exact: list[dict],
-    near: list[dict],
-    hash_ok: bool,
-) -> list[str]:
+def _has_minimum_fields(offer: Offer) -> bool:
+    """Return whether the minimum extracted field set is present.
+
+    That set is a role title, a company (trusted id or claimed name) and a
+    candidate (account or claimed name).
+    """
+    has_company = offer.company_id is not None or normalize_text(offer.declared_company_name)
+    has_candidate = offer.candidate_user_id is not None or normalize_text(
+        offer.declared_candidate_name
+    )
+    return bool(normalize_text(offer.role_title) and has_company and has_candidate)
+
+
+def _duplicate_flags(offer: Offer, exact: list[dict[str, Any]]) -> list[str]:
+    """Flag exact duplicates, and identical bytes that describe different parties."""
+    if not exact:
+        return []
+    flags = [REASON_EXACT_DUPLICATE]
+    declared = normalize_text(offer.declared_company_name)
+    for match in exact:
+        candidate_differs = match["candidate_user_id"] != offer.candidate_user_id
+        company_differs = normalize_text(match["declared_company_name"]) != declared
+        if candidate_differs or company_differs:
+            flags.append(REASON_INCONSISTENT_METADATA)
+            break
+    return flags
+
+
+def _completeness_flags(offer: Offer) -> list[str]:
+    """Flag missing offer identifiers and an incomplete minimum field set."""
     flags: list[str] = []
-
-    # Unexpected document modifications.
-    if not hash_ok:
-        flags.append(REASON_HASH_MISMATCH)
-
-    # Exact duplicates, and conflicts where identical bytes describe two
-    # different parties (or two conflicting companies).
-    if exact:
-        flags.append(REASON_EXACT_DUPLICATE)
-        declared = _norm(offer.declared_company_name)
-        for match in exact:
-            candidate_differs = match["candidate_user_id"] != offer.candidate_user_id
-            company_differs = _norm(match["declared_company_name"]) != declared
-            if candidate_differs or company_differs:
-                flags.append(REASON_INCONSISTENT_METADATA)
-                break
-
-    if near:
-        flags.append(REASON_NEAR_DUPLICATE)
-
-    # Missing offer identifiers.
     if offer.issued_on is None or (
-        offer.company_id is None and _norm(offer.declared_company_name) is None
+        offer.company_id is None and normalize_text(offer.declared_company_name) is None
     ):
         flags.append(REASON_MISSING_IDENTIFIER)
-
-    # Inconsistent extracted information: the minimum field set is incomplete.
-    has_company = bool(
-        offer.company_id is not None or _norm(offer.declared_company_name)
-    )
-    has_candidate = bool(
-        offer.candidate_user_id is not None or _norm(offer.declared_candidate_name)
-    )
-    if not (_norm(offer.role_title) and has_company and has_candidate):
+    if not _has_minimum_fields(offer):
         flags.append(REASON_EXTRACTION_INCOMPLETE)
+    return flags
 
-    # Suspicious compensation mismatches.
-    ours = _compensation_row(offer)
+
+def _compensation_flags(offer: Offer, exact: list[dict[str, Any]]) -> list[str]:
+    """Flag incomplete compensation and conflicts with an exact duplicate's figures."""
+    flags: list[str] = []
+    ours = _compensation_row(offer.id)
     if ours.base_amount is not None and ours.pay_period is None:
         flags.append(REASON_COMPENSATION_INCOMPLETE)
     for match in exact:
-        partner = db.session.execute(
-            db.select(
-                Offer.currency,
-                Offer.base_amount,
-                Offer.bonus_amount,
-                Offer.pay_period,
-            ).where(Offer.id == match["offer_id"])
-        ).one()
-        if _compensation_differs(ours, partner):
+        if _compensation_differs(ours, _compensation_row(match["offer_id"])):
             flags.append(REASON_COMPENSATION_MISMATCH)
             break
+    return flags
 
+
+def _suspicious_flags(
+    offer: Offer,
+    exact: list[dict[str, Any]],
+    near: list[dict[str, Any]],
+    hash_ok: bool,
+) -> list[str]:
+    """Return every suspicious-document flag raised for the offer, in a stable order."""
+    flags: list[str] = []
+    # Unexpected document modifications.
+    if not hash_ok:
+        flags.append(REASON_HASH_MISMATCH)
+    flags.extend(_duplicate_flags(offer, exact))
+    if near:
+        flags.append(REASON_NEAR_DUPLICATE)
+    flags.extend(_completeness_flags(offer))
+    flags.extend(_compensation_flags(offer, exact))
     return _dedupe(flags)
 
 
@@ -381,6 +401,10 @@ def compute_signal(offer: Offer) -> SignalResult:
 # Preconditions for ``verified`` (PROJECT_ARCHITECTURE.md §9.1)
 # --------------------------------------------------------------------------- #
 def _exact_duplicate_verified_elsewhere(offer: Offer) -> bool:
+    """Return whether the same bytes are already verified for another party.
+
+    Another party means a different candidate or a different company.
+    """
     rows = db.session.execute(
         db.select(Offer.id)
         .where(
@@ -401,7 +425,11 @@ def _exact_duplicate_verified_elsewhere(offer: Offer) -> bool:
 
 
 def _issuer_path_ok(offer: Offer, issuer_confirmed: bool) -> bool:
-    """An authorized confirmation, or a company issue from an approved company."""
+    """Return whether the issuer stands behind the offer.
+
+    That is an authorized confirmation, or a company issue from an approved
+    company that has at least one active member.
+    """
     if issuer_confirmed:
         return True
     if offer.source != "company_issue" or offer.company_id is None:
@@ -421,6 +449,7 @@ def _issuer_path_ok(offer: Offer, issuer_confirmed: bool) -> bool:
 
 
 def _hash_blacklisted(offer: Offer) -> bool:
+    """Return whether the offer's document hash has an active blacklist entry."""
     row = db.session.execute(
         db.select(BlacklistRecord.id)
         .where(
@@ -449,11 +478,7 @@ def evaluate_verify_preconditions(
     if not signal.hash_recheck_ok:
         missing.append(REASON_HASH_MISMATCH)
 
-    has_company = offer.company_id is not None or _norm(offer.declared_company_name)
-    has_candidate = offer.candidate_user_id is not None or _norm(
-        offer.declared_candidate_name
-    )
-    if not (_norm(offer.role_title) and has_company and has_candidate):
+    if not _has_minimum_fields(offer):
         missing.append(REASON_EXTRACTION_INCOMPLETE)
 
     if _exact_duplicate_verified_elsewhere(offer):

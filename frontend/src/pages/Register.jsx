@@ -1,23 +1,37 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
-  Eye, EyeOff, Mail, Lock, User, Building2, GraduationCap,
-  Globe, ArrowRight, ArrowLeft, Loader2, Briefcase,
+  Mail,
+  Lock,
+  User,
+  Building2,
+  GraduationCap,
+  Globe,
+  ArrowRight,
+  Briefcase,
 } from 'lucide-react';
+import AuthField from '../components/auth/AuthField';
+import {
+  AuthBackButton,
+  AuthError,
+  AuthHeading,
+  AuthSubmitButton,
+} from '../components/auth/AuthFormParts';
+import { hasErrors, isValidEmail, isValidWebUrl } from '../components/common/validation';
 import { useAuth } from '../context/AuthContext';
 import { getRoleHomePath } from '../utils/roles';
 
-/* ═══════════════════════════════════════
-   ROLE DEFINITIONS
-   ═══════════════════════════════════════ */
-const ROLES = [
+/** Registration wizard steps. */
+const STEP = Object.freeze({ ROLE: 'role', FORM: 'form' });
+
+/** Self-service roles offered on the role selection step. */
+const ROLE_OPTIONS = [
   {
     id: 'candidate',
     cardTitle: 'Register as Candidate',
     label: 'Candidate',
     description: 'Verify offer letters and protect your career',
     icon: GraduationCap,
-    color: 'navy',
   },
   {
     id: 'hr',
@@ -25,7 +39,6 @@ const ROLES = [
     label: 'HR Professional',
     description: 'Issue verified offers and manage compliance',
     icon: Briefcase,
-    color: 'accent',
   },
   {
     id: 'company',
@@ -33,134 +46,228 @@ const ROLES = [
     label: 'Company',
     description: 'Build trust with a verified company profile',
     icon: Building2,
-    color: 'navy',
   },
 ];
 
-/* ═══════════════════════════════════════
-   FIELD DEFINITIONS PER ROLE
-   ═══════════════════════════════════════ */
-const FIELDS = {
+const PASSWORD_PLACEHOLDER = '••••••••';
+
+const PASSWORD_FIELD = {
+  name: 'password',
+  label: 'Password',
+  type: 'password',
+  placeholder: PASSWORD_PLACEHOLDER,
+  icon: Lock,
+  autoComplete: 'new-password',
+};
+
+/** Form fields shown for each role, in display order. */
+const FIELDS_BY_ROLE = {
   candidate: [
     { name: 'name', label: 'Full Name', type: 'text', placeholder: 'Priya Sharma', icon: User, autoComplete: 'name' },
     { name: 'email', label: 'Email Address', type: 'email', placeholder: 'you@example.com', icon: Mail, autoComplete: 'email' },
-    { name: 'password', label: 'Password', type: 'password', placeholder: '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022', icon: Lock, autoComplete: 'new-password' },
+    PASSWORD_FIELD,
     { name: 'college', label: 'College / University', type: 'text', placeholder: 'IIT Delhi', icon: GraduationCap },
   ],
   hr: [
     { name: 'name', label: 'Full Name', type: 'text', placeholder: 'Rahul Mehta', icon: User, autoComplete: 'name' },
     { name: 'email', label: 'Email Address', type: 'email', placeholder: 'you@company.com', icon: Mail, autoComplete: 'email' },
     { name: 'companyName', label: 'Company Name', type: 'text', placeholder: 'TechCorp', icon: Building2 },
-    { name: 'password', label: 'Password', type: 'password', placeholder: '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022', icon: Lock, autoComplete: 'new-password' },
+    PASSWORD_FIELD,
   ],
   company: [
     { name: 'companyName', label: 'Company Name', type: 'text', placeholder: 'TechCorp Inc.', icon: Building2 },
     { name: 'email', label: 'Official Email', type: 'email', placeholder: 'contact@company.com', icon: Mail, autoComplete: 'email' },
     { name: 'website', label: 'Website', type: 'url', placeholder: 'https://company.com', icon: Globe },
-    { name: 'password', label: 'Password', type: 'password', placeholder: '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022', icon: Lock, autoComplete: 'new-password' },
+    PASSWORD_FIELD,
   ],
 };
 
-/* ═══════════════════════════════════════
-   VALIDATION
-   ═══════════════════════════════════════ */
+/** Field names as they appear in "… is required" messages. */
+const FIELD_DISPLAY_NAMES = {
+  companyName: 'Company name',
+  name: 'Full name',
+  email: 'Email',
+  password: 'Password',
+  college: 'College',
+  website: 'Website',
+};
+
+const MIN_PASSWORD_LENGTH = 12;
+
+/**
+ * Password policy. Each rule contributes one point to the strength meter and
+ * supplies the message shown when it is the first rule to fail.
+ */
+const PASSWORD_RULES = [
+  {
+    test: (value) => value.length >= MIN_PASSWORD_LENGTH,
+    message: `Must be at least ${MIN_PASSWORD_LENGTH} characters`,
+  },
+  { test: (value) => /[A-Z]/.test(value), message: 'Must include an uppercase letter' },
+  { test: (value) => /[0-9]/.test(value), message: 'Must include a number' },
+  { test: (value) => /[^A-Za-z0-9]/.test(value), message: 'Must include a special character' },
+];
+
+/** Strength meter levels, weakest first; one per satisfied password rule. */
+const STRENGTH_LEVELS = [
+  { label: 'Weak', barClass: 'bg-danger-500', textClass: 'text-danger-500' },
+  { label: 'Fair', barClass: 'bg-warning-500', textClass: 'text-warning-500' },
+  { label: 'Good', barClass: 'bg-accent-500', textClass: 'text-accent-500' },
+  { label: 'Strong', barClass: 'bg-success-500', textClass: 'text-success-500' },
+];
+
+/**
+ * Validates a single registration field.
+ *
+ * @param {string} name - Field name.
+ * @param {string} value - Field value.
+ * @returns {string} An error message, or an empty string when the value is valid.
+ */
 function validateField(name, value) {
-  if (!value || !value.trim()) return `${friendlyName(name)} is required`;
-  if (name === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return 'Enter a valid email address';
+  if (!value || !value.trim()) return `${FIELD_DISPLAY_NAMES[name] || name} is required`;
+  if (name === 'email' && !isValidEmail(value)) return 'Enter a valid email address';
   if (name === 'password') {
-    if (value.length < 12) return 'Must be at least 12 characters';
-    if (!/[A-Z]/.test(value)) return 'Must include an uppercase letter';
-    if (!/[0-9]/.test(value)) return 'Must include a number';
-    if (!/[^A-Za-z0-9]/.test(value)) return 'Must include a special character';
+    const failedRule = PASSWORD_RULES.find((rule) => !rule.test(value));
+    if (failedRule) return failedRule.message;
   }
-  if (name === 'website' && !/^https?:\/\/.+\..+/.test(value)) return 'Enter a valid URL (https://…)';
+  if (name === 'website' && !isValidWebUrl(value)) return 'Enter a valid URL (https://…)';
   return '';
 }
 
-function friendlyName(name) {
-  const map = { companyName: 'Company name', name: 'Full name', email: 'Email', password: 'Password', college: 'College', website: 'Website' };
-  return map[name] || name;
-}
-
-/* ═══════════════════════════════════════
-   PASSWORD STRENGTH METER
-   ═══════════════════════════════════════ */
+/**
+ * Four-segment meter reflecting how many password rules the value satisfies.
+ * Renders nothing for an empty value.
+ *
+ * @param {object} props
+ * @param {string} props.value - Password being typed.
+ */
 function PasswordStrength({ value }) {
   if (!value) return null;
-  let score = 0;
-  if (value.length >= 12) score++;
-  if (/[A-Z]/.test(value)) score++;
-  if (/[0-9]/.test(value)) score++;
-  if (/[^A-Za-z0-9]/.test(value)) score++;
 
-  const levels = ['Weak', 'Fair', 'Good', 'Strong'];
-  const colors = ['bg-danger-500', 'bg-warning-500', 'bg-accent-500', 'bg-success-500'];
-  const idx = Math.max(0, score - 1);
+  const score = PASSWORD_RULES.filter((rule) => rule.test(value)).length;
+  const levelIndex = Math.max(0, score - 1);
+  const level = STRENGTH_LEVELS[levelIndex];
 
   return (
     <div className="mt-2">
-      <div className="flex gap-1">
-        {[0, 1, 2, 3].map((i) => (
+      <div className="flex gap-1" aria-hidden="true">
+        {STRENGTH_LEVELS.map(({ label }, index) => (
           <div
-            key={i}
-            className={`h-1 flex-1 rounded-full transition-colors ${i <= idx ? colors[idx] : 'bg-gray-200'}`}
+            key={label}
+            className={`h-1 flex-1 rounded-full transition-colors ${
+              index <= levelIndex ? level.barClass : 'bg-gray-200'
+            }`}
           />
         ))}
       </div>
-      <p className={`mt-1 text-xs font-medium ${colors[idx].replace('bg-', 'text-')}`}>
-        {levels[idx]}
+      <p className={`mt-1 text-xs font-medium ${level.textClass}`}>
+        <span className="sr-only">Password strength: </span>
+        {level.label}
       </p>
     </div>
   );
 }
 
-/* ═══════════════════════════════════════
-   REGISTER PAGE
-   ═══════════════════════════════════════ */
+/**
+ * Footer link to the sign-in page, shown on both registration steps.
+ */
+function SignInPrompt() {
+  return (
+    <p className="mt-8 text-center text-sm text-gray-500">
+      Already have an account?{' '}
+      <Link to="/login" className="font-semibold text-navy-600 hover:text-navy-800 transition-colors">
+        Sign in
+      </Link>
+    </p>
+  );
+}
+
+/**
+ * First registration step: choose which kind of account to create.
+ *
+ * @param {object} props
+ * @param {(roleId: string) => void} props.onSelect - Called with the chosen role id.
+ */
+function RoleSelection({ onSelect }) {
+  return (
+    <>
+      <AuthHeading title="Create your account" subtitle="Choose how you want to use OfferTrust." />
+
+      <div className="space-y-3">
+        {ROLE_OPTIONS.map(({ id, cardTitle, description, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => onSelect(id)}
+            className="group flex w-full items-center gap-4 rounded-2xl border border-gray-200 bg-white p-5 text-left shadow-card transition-all hover:-translate-y-0.5 hover:border-navy-300 hover:shadow-card-hover"
+          >
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-navy-50 transition-colors group-hover:bg-navy-100">
+              <Icon className="h-6 w-6 text-navy-700" />
+            </div>
+            <div className="flex-1">
+              <p className="font-semibold text-navy-900">{cardTitle}</p>
+              <p className="mt-0.5 text-sm text-gray-500">{description}</p>
+            </div>
+            <ArrowRight className="h-5 w-5 text-gray-300 transition-all group-hover:translate-x-1 group-hover:text-navy-600" />
+          </button>
+        ))}
+      </div>
+
+      <SignInPrompt />
+    </>
+  );
+}
+
+/**
+ * Two-step registration page: pick a role, then complete that role's form.
+ * Redirects to the new user's role home on success.
+ */
 export default function Register() {
   const navigate = useNavigate();
   const { register } = useAuth();
 
-  const [step, setStep] = useState('role'); // 'role' | 'form'
+  const [step, setStep] = useState(STEP.ROLE);
   const [selectedRole, setSelectedRole] = useState(null);
   const [form, setForm] = useState({});
-  const [showPass, setShowPass] = useState(false);
   const [errors, setErrors] = useState({});
   const [apiError, setApiError] = useState('');
   const [loading, setLoading] = useState(false);
   const [agreed, setAgreed] = useState(false);
 
-  /* ── Handlers ── */
   const selectRole = (roleId) => {
     setSelectedRole(roleId);
     setForm({});
     setErrors({});
     setApiError('');
-    setStep('form');
+    setStep(STEP.FORM);
   };
 
   const goBack = () => {
-    setStep('role');
+    setStep(STEP.ROLE);
     setErrors({});
     setApiError('');
   };
 
-  const onChange = (field) => (e) => {
-    setForm((p) => ({ ...p, [field]: e.target.value }));
-    if (errors[field]) setErrors((p) => ({ ...p, [field]: '' }));
+  const handleFieldChange = (field) => (e) => {
+    setForm((prev) => ({ ...prev, [field]: e.target.value }));
+    if (errors[field]) setErrors((prev) => ({ ...prev, [field]: '' }));
     if (apiError) setApiError('');
   };
 
+  const handleAgreedChange = (e) => {
+    setAgreed(e.target.checked);
+    if (errors.agreed) setErrors((prev) => ({ ...prev, agreed: '' }));
+  };
+
   const validate = () => {
-    const fields = FIELDS[selectedRole];
-    const errs = {};
-    fields.forEach(({ name }) => {
-      const msg = validateField(name, form[name] || '');
-      if (msg) errs[name] = msg;
+    const validationErrors = {};
+    FIELDS_BY_ROLE[selectedRole].forEach(({ name }) => {
+      const message = validateField(name, form[name] || '');
+      if (message) validationErrors[name] = message;
     });
-    if (!agreed) errs.agreed = 'You must agree to the terms';
-    setErrors(errs);
-    return Object.keys(errs).length === 0;
+    if (!agreed) validationErrors.agreed = 'You must agree to the terms';
+    setErrors(validationErrors);
+    return !hasErrors(validationErrors);
   };
 
   const handleSubmit = async (e) => {
@@ -179,130 +286,50 @@ export default function Register() {
     }
   };
 
-  /* ═══════════════════════════════════════
-     RENDER — ROLE SELECTION
-     ═══════════════════════════════════════ */
-  if (step === 'role') {
-    return (
-      <>
-        <div className="mb-8">
-          <h2 className="text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">
-            Create your account
-          </h2>
-          <p className="mt-2 text-sm text-gray-500">
-            Choose how you want to use OfferTrust.
-          </p>
-        </div>
-
-        <div className="space-y-3">
-          {ROLES.map(({ id, cardTitle, description, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => selectRole(id)}
-              className="group flex w-full items-center gap-4 rounded-2xl border border-gray-200 bg-white p-5 text-left shadow-card transition-all hover:-translate-y-0.5 hover:border-navy-300 hover:shadow-card-hover"
-            >
-              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-navy-50 transition-colors group-hover:bg-navy-100">
-                <Icon className="h-6 w-6 text-navy-700" />
-              </div>
-              <div className="flex-1">
-                <p className="font-semibold text-navy-900">{cardTitle}</p>
-                <p className="mt-0.5 text-sm text-gray-500">{description}</p>
-              </div>
-              <ArrowRight className="h-5 w-5 text-gray-300 transition-all group-hover:translate-x-1 group-hover:text-navy-600" />
-            </button>
-          ))}
-        </div>
-
-        <p className="mt-8 text-center text-sm text-gray-500">
-          Already have an account?{' '}
-          <Link to="/login" className="font-semibold text-navy-600 hover:text-navy-800 transition-colors">
-            Sign in
-          </Link>
-        </p>
-      </>
-    );
+  if (step === STEP.ROLE) {
+    return <RoleSelection onSelect={selectRole} />;
   }
 
-  /* ═══════════════════════════════════════
-     RENDER — REGISTRATION FORM
-     ═══════════════════════════════════════ */
-  const fields = FIELDS[selectedRole];
-  const roleLabel = ROLES.find((r) => r.id === selectedRole)?.label;
+  const fields = FIELDS_BY_ROLE[selectedRole];
+  const roleLabel = ROLE_OPTIONS.find((role) => role.id === selectedRole)?.label;
 
   return (
     <>
-      {/* Back + header */}
-      <button
-        type="button"
-        onClick={goBack}
-        className="mb-4 inline-flex items-center gap-1.5 text-sm font-medium text-gray-500 hover:text-navy-700 transition-colors"
-      >
-        <ArrowLeft className="h-4 w-4" />
-        Change role
-      </button>
+      <AuthBackButton onClick={goBack}>Change role</AuthBackButton>
 
-      <div className="mb-8">
-        <h2 className="text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">
-          Register as {roleLabel}
-        </h2>
-        <p className="mt-2 text-sm text-gray-500">
-          Fill in the details below to create your account.
-        </p>
-      </div>
+      <AuthHeading
+        title={`Register as ${roleLabel}`}
+        subtitle="Fill in the details below to create your account."
+      />
 
-      {/* API error */}
-      {apiError && (
-        <div className="mb-4 rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-600">
-          {apiError}
-        </div>
-      )}
+      <AuthError>{apiError}</AuthError>
 
       <form onSubmit={handleSubmit} className="space-y-5" noValidate>
-        {fields.map(({ name, label, type, placeholder, icon: Icon, autoComplete }) => (
-          <div key={name}>
-            <label htmlFor={name} className="mb-1.5 block text-sm font-medium text-gray-700">
-              {label}
-            </label>
-            <div className="relative">
-              <Icon className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-              <input
-                id={name}
-                type={type === 'password' ? (showPass ? 'text' : 'password') : type}
-                autoComplete={autoComplete}
-                placeholder={placeholder}
-                value={form[name] || ''}
-                onChange={onChange(name)}
-                className={`w-full rounded-xl border bg-white py-3 pl-10 text-sm outline-none transition-colors placeholder:text-gray-400 focus:ring-2 focus:ring-navy-200 ${
-                  type === 'password' ? 'pr-11' : 'pr-4'
-                } ${errors[name] ? 'border-danger-400 focus:ring-danger-200' : 'border-gray-300 hover:border-gray-400'}`}
-              />
-              {type === 'password' && (
-                <button
-                  type="button"
-                  onClick={() => setShowPass(!showPass)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-                  tabIndex={-1}
-                >
-                  {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              )}
-            </div>
-            {errors[name] && <p className="mt-1.5 text-xs text-danger-500">{errors[name]}</p>}
+        {fields.map(({ name, label, type, placeholder, icon, autoComplete }) => (
+          <AuthField
+            key={name}
+            id={name}
+            label={label}
+            icon={icon}
+            type={type}
+            autoComplete={autoComplete}
+            placeholder={placeholder}
+            value={form[name] || ''}
+            onChange={handleFieldChange(name)}
+            error={errors[name]}
+          >
             {type === 'password' && <PasswordStrength value={form[name] || ''} />}
-          </div>
+          </AuthField>
         ))}
 
-        {/* Terms */}
         <div>
           <label className="flex items-start gap-2.5 text-sm text-gray-600 cursor-pointer select-none">
             <input
               type="checkbox"
               checked={agreed}
-              onChange={(e) => {
-                setAgreed(e.target.checked);
-                if (errors.agreed) setErrors((p) => ({ ...p, agreed: '' }));
-              }}
+              onChange={handleAgreedChange}
+              aria-invalid={errors.agreed ? true : undefined}
+              aria-describedby={errors.agreed ? 'agreed-error' : undefined}
               className="mt-0.5 h-4 w-4 rounded border-gray-300 text-navy-600 focus:ring-navy-500"
             />
             <span>
@@ -312,32 +339,19 @@ export default function Register() {
               <a href="#" className="font-medium text-navy-600 hover:underline">Privacy Policy</a>.
             </span>
           </label>
-          {errors.agreed && <p className="mt-1.5 text-xs text-danger-500">{errors.agreed}</p>}
+          {errors.agreed && (
+            <p id="agreed-error" className="mt-1.5 text-xs text-danger-500">
+              {errors.agreed}
+            </p>
+          )}
         </div>
 
-        {/* Submit */}
-        <button
-          type="submit"
-          disabled={loading}
-          className="group flex w-full items-center justify-center gap-2 rounded-xl bg-navy-700 py-3 text-sm font-semibold text-white transition-all hover:bg-navy-800 disabled:opacity-60 disabled:cursor-not-allowed"
-        >
-          {loading ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <>
-              Create Account
-              <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
-            </>
-          )}
-        </button>
+        <AuthSubmitButton loading={loading} loadingLabel="Creating account…" showArrow>
+          Create Account
+        </AuthSubmitButton>
       </form>
 
-      <p className="mt-8 text-center text-sm text-gray-500">
-        Already have an account?{' '}
-        <Link to="/login" className="font-semibold text-navy-600 hover:text-navy-800 transition-colors">
-          Sign in
-        </Link>
-      </p>
+      <SignInPrompt />
     </>
   );
 }

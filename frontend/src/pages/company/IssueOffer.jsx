@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
 import {
   User,
   Mail,
@@ -17,17 +16,38 @@ import Card from '../../components/Card';
 import Badge from '../../components/Badge';
 import Button from '../../components/Button';
 import CompanyVerificationBanner from '../../components/company/CompanyVerificationBanner';
+import DetailRow from '../../components/common/DetailRow';
+import PageHeader from '../../components/common/PageHeader';
+import TextField from '../../components/common/TextField';
+import { hasErrors, isValidEmail } from '../../components/common/validation';
 import { useCompany } from '../../context/CompanyContext';
 import { formatDate } from '../../utils/helpers';
 
+const OFFER_ID_PREFIX = 'OT-TC-2026';
+/** Inclusive lower bound and size of the random numeric suffix range (1100–9998). */
+const OFFER_ID_SUFFIX_MIN = 1100;
+const OFFER_ID_SUFFIX_RANGE = 8899;
+
+/** Shown in the preview for fields the user has not filled in yet. */
+const EMPTY_VALUE = '—';
+
+/**
+ * Generates a candidate offer id in the company's registry format.
+ *
+ * @returns {string} Offer id such as `OT-TC-2026-4821`.
+ */
 function generateOfferId() {
-  return `OT-TC-2026-${Math.floor(1100 + Math.random() * 8899)}`;
+  const suffix = Math.floor(OFFER_ID_SUFFIX_MIN + Math.random() * OFFER_ID_SUFFIX_RANGE);
+  return `${OFFER_ID_PREFIX}-${suffix}`;
 }
 
-export default function IssueOffer() {
-  const { profile, createOffer } = useCompany();
-
-  const [form, setForm] = useState({
+/**
+ * Creates a blank offer form with a freshly generated offer id.
+ *
+ * @returns {object} Initial form values.
+ */
+function createEmptyForm() {
+  return {
     candidateName: '',
     candidateEmail: '',
     jobRole: '',
@@ -35,39 +55,157 @@ export default function IssueOffer() {
     joiningDate: '',
     id: generateOfferId(),
     expiryDate: '',
-  });
+  };
+}
+
+/**
+ * Validates the offer form.
+ *
+ * @param {object} form - Current form values.
+ * @returns {Record<string, string>} Error messages keyed by field; empty when valid.
+ */
+function validateOffer(form) {
+  const errors = {};
+  if (!form.candidateName.trim()) errors.candidateName = 'Candidate name is required';
+  if (!form.candidateEmail.trim() || !isValidEmail(form.candidateEmail)) {
+    errors.candidateEmail = 'Valid candidate email is required';
+  }
+  if (!form.jobRole.trim()) errors.jobRole = 'Job role is required';
+  if (!form.ctc.trim()) errors.ctc = 'CTC is required';
+  if (!form.joiningDate) errors.joiningDate = 'Joining date is required';
+  if (!form.id.trim()) errors.id = 'Offer ID is required';
+  if (!form.expiryDate) {
+    errors.expiryDate = 'Offer expiry date is required';
+  } else if (form.joiningDate && form.expiryDate > form.joiningDate) {
+    // ISO yyyy-mm-dd strings compare chronologically.
+    errors.expiryDate = 'Expiry date should be on or before the joining date';
+  }
+  return errors;
+}
+
+/**
+ * Confirmation shown after an offer has been issued, linking to the registry.
+ *
+ * @param {object} props
+ * @param {{id: string, signatureHash: string}} props.offer - The offer that was just issued.
+ */
+function IssuedOfferNotice({ offer }) {
+  return (
+    <div
+      role="status"
+      className="mb-5 flex flex-col gap-3 rounded-xl border border-success-200 bg-success-50 p-4 sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex items-start gap-2.5">
+        <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-success-600" />
+        <div>
+          <p className="text-sm font-semibold text-success-600">Offer {offer.id} Issued</p>
+          <p className="text-xs text-gray-600">
+            Signature hash <code className="font-mono">{offer.signatureHash}</code> registered.
+          </p>
+        </div>
+      </div>
+      <Button to="/company/offers" className="self-start sm:self-auto" variant="primary" size="sm" iconRight={ArrowRight}>
+        Manage Offers
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * Live preview of the registry entry that will be created from the form.
+ *
+ * @param {object} props
+ * @param {object} props.profile - Issuing company profile.
+ * @param {object} props.form - Current form values.
+ */
+function OfferSummaryPreview({ profile, form }) {
+  return (
+    <Card className="lg:col-span-5 flex flex-col justify-between" gradient>
+      <div>
+        <Card.Header>
+          <div>
+            <Card.Title>Offer Summary Preview</Card.Title>
+            <Card.Description>Live preview of registry entry</Card.Description>
+          </div>
+          <Badge color={profile.approvedByAdmin ? 'success' : 'warning'} size="sm">
+            {profile.verificationStatus}
+          </Badge>
+        </Card.Header>
+
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-card space-y-4">
+          <div className="flex items-start justify-between border-b border-gray-100 pb-4">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-gray-400">
+                Issuing Company
+              </p>
+              <p className="text-base font-bold text-navy-900">{profile.companyName}</p>
+              <p className="text-xs text-gray-500">{profile.officialEmail}</p>
+            </div>
+            <span className="rounded-lg bg-navy-50 px-2.5 py-1 font-mono text-xs font-semibold text-navy-700">
+              {form.id || OFFER_ID_PREFIX}
+            </span>
+          </div>
+
+          <div className="space-y-2.5 text-xs">
+            <DetailRow label="Candidate">
+              <span className="font-semibold text-navy-900">
+                {form.candidateName || EMPTY_VALUE}
+              </span>
+            </DetailRow>
+            <DetailRow label="Email">
+              <span className="text-gray-700">{form.candidateEmail || EMPTY_VALUE}</span>
+            </DetailRow>
+            <DetailRow label="Job Role">
+              <span className="font-medium text-navy-900">{form.jobRole || EMPTY_VALUE}</span>
+            </DetailRow>
+            <DetailRow label="Offered CTC">
+              <span className="font-bold text-navy-900">{form.ctc || EMPTY_VALUE}</span>
+            </DetailRow>
+            <DetailRow label="Joining Date">
+              <span className="text-gray-700">
+                {form.joiningDate ? formatDate(form.joiningDate) : EMPTY_VALUE}
+              </span>
+            </DetailRow>
+            <DetailRow label="Offer Expiry">
+              <span className="text-gray-700">
+                {form.expiryDate ? formatDate(form.expiryDate) : EMPTY_VALUE}
+              </span>
+            </DetailRow>
+          </div>
+        </div>
+      </div>
+
+      <p className="mt-4 text-xs text-gray-500">
+        Issued offers receive a unique cryptographic hash so candidates and verifiers can validate authenticity without exposing private salary data publicly.
+      </p>
+    </Card>
+  );
+}
+
+/**
+ * Company page for issuing a digitally fingerprinted offer: validated form
+ * on the left, live registry-entry preview on the right.
+ */
+export default function IssueOffer() {
+  const { profile, createOffer } = useCompany();
+
+  const [form, setForm] = useState(createEmptyForm);
   const [errors, setErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
   const [issuedOffer, setIssuedOffer] = useState(null);
 
-  const onChange = (field) => (e) => {
-    setForm((p) => ({ ...p, [field]: e.target.value }));
-    if (errors[field]) setErrors((p) => ({ ...p, [field]: '' }));
+  const handleFieldChange = (field) => (e) => {
+    setForm((prev) => ({ ...prev, [field]: e.target.value }));
+    if (errors[field]) setErrors((prev) => ({ ...prev, [field]: '' }));
     if (issuedOffer) setIssuedOffer(null);
-  };
-
-  const validate = () => {
-    const errs = {};
-    if (!form.candidateName.trim()) errs.candidateName = 'Candidate name is required';
-    if (!form.candidateEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.candidateEmail)) {
-      errs.candidateEmail = 'Valid candidate email is required';
-    }
-    if (!form.jobRole.trim()) errs.jobRole = 'Job role is required';
-    if (!form.ctc.trim()) errs.ctc = 'CTC is required';
-    if (!form.joiningDate) errs.joiningDate = 'Joining date is required';
-    if (!form.id.trim()) errs.id = 'Offer ID is required';
-    if (!form.expiryDate) {
-      errs.expiryDate = 'Offer expiry date is required';
-    } else if (form.joiningDate && form.expiryDate > form.joiningDate) {
-      errs.expiryDate = 'Expiry date should be on or before the joining date';
-    }
-    setErrors(errs);
-    return Object.keys(errs).length === 0;
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!validate()) return;
+
+    const validationErrors = validateOffer(form);
+    setErrors(validationErrors);
+    if (hasErrors(validationErrors)) return;
 
     setSubmitting(true);
     try {
@@ -81,15 +219,7 @@ export default function IssueOffer() {
         expiryDate: form.expiryDate,
       });
       setIssuedOffer(saved);
-      setForm({
-        candidateName: '',
-        candidateEmail: '',
-        jobRole: '',
-        ctc: '',
-        joiningDate: '',
-        id: generateOfferId(),
-        expiryDate: '',
-      });
+      setForm(createEmptyForm());
     } finally {
       setSubmitting(false);
     }
@@ -97,17 +227,14 @@ export default function IssueOffer() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-navy-900">Issue Offer</h1>
-        <p className="mt-1 text-sm text-gray-500">
-          Generate a digitally fingerprinted recruitment offer letter registered under {profile.companyName}.
-        </p>
-      </div>
+      <PageHeader
+        title="Issue Offer"
+        description={`Generate a digitally fingerprinted recruitment offer letter registered under ${profile.companyName}.`}
+      />
 
       <CompanyVerificationBanner profile={profile} compact />
 
       <div className="grid gap-6 lg:grid-cols-12">
-        {/* Form */}
         <Card className="lg:col-span-7">
           <Card.Header>
             <div>
@@ -116,120 +243,56 @@ export default function IssueOffer() {
             </div>
           </Card.Header>
 
-          {issuedOffer && (
-            <div className="mb-5 flex flex-col gap-3 rounded-xl border border-success-200 bg-success-50 p-4 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-start gap-2.5">
-                <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-success-600" />
-                <div>
-                  <p className="text-sm font-semibold text-success-600">
-                    Offer {issuedOffer.id} Issued
-                  </p>
-                  <p className="text-xs text-gray-600">
-                    Signature hash <code className="font-mono">{issuedOffer.signatureHash}</code> registered.
-                  </p>
-                </div>
-              </div>
-              <Link to="/company/offers">
-                <Button variant="primary" size="sm" iconRight={ArrowRight}>
-                  Manage Offers
-                </Button>
-              </Link>
-            </div>
-          )}
+          {issuedOffer && <IssuedOfferNotice offer={issuedOffer} />}
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label htmlFor="candidateName" className="mb-1 block text-xs font-medium text-gray-700">
-                  Candidate Name
-                </label>
-                <div className="relative">
-                  <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    id="candidateName"
-                    type="text"
-                    placeholder="e.g. Priya Sharma"
-                    value={form.candidateName}
-                    onChange={onChange('candidateName')}
-                    className={`w-full rounded-xl border py-2.5 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-navy-100 ${
-                      errors.candidateName ? 'border-danger-400' : 'border-gray-300'
-                    }`}
-                  />
-                </div>
-                {errors.candidateName && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.candidateName}</p>
-                )}
-              </div>
-
-              <div>
-                <label htmlFor="candidateEmail" className="mb-1 block text-xs font-medium text-gray-700">
-                  Candidate Email
-                </label>
-                <div className="relative">
-                  <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    id="candidateEmail"
-                    type="email"
-                    placeholder="e.g. candidate@example.com"
-                    value={form.candidateEmail}
-                    onChange={onChange('candidateEmail')}
-                    className={`w-full rounded-xl border py-2.5 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-navy-100 ${
-                      errors.candidateEmail ? 'border-danger-400' : 'border-gray-300'
-                    }`}
-                  />
-                </div>
-                {errors.candidateEmail && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.candidateEmail}</p>
-                )}
-              </div>
+              <TextField
+                id="candidateName"
+                label="Candidate Name"
+                icon={User}
+                type="text"
+                placeholder="e.g. Priya Sharma"
+                value={form.candidateName}
+                onChange={handleFieldChange('candidateName')}
+                error={errors.candidateName}
+              />
+              <TextField
+                id="candidateEmail"
+                label="Candidate Email"
+                icon={Mail}
+                type="email"
+                placeholder="e.g. candidate@example.com"
+                value={form.candidateEmail}
+                onChange={handleFieldChange('candidateEmail')}
+                error={errors.candidateEmail}
+              />
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label htmlFor="jobRole" className="mb-1 block text-xs font-medium text-gray-700">
-                  Job Role
-                </label>
-                <div className="relative">
-                  <Briefcase className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    id="jobRole"
-                    type="text"
-                    placeholder="e.g. Senior React Developer"
-                    value={form.jobRole}
-                    onChange={onChange('jobRole')}
-                    className={`w-full rounded-xl border py-2.5 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-navy-100 ${
-                      errors.jobRole ? 'border-danger-400' : 'border-gray-300'
-                    }`}
-                  />
-                </div>
-                {errors.jobRole && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.jobRole}</p>
-                )}
-              </div>
-
-              <div>
-                <label htmlFor="ctc" className="mb-1 block text-xs font-medium text-gray-700">
-                  CTC
-                </label>
-                <div className="relative">
-                  <IndianRupee className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    id="ctc"
-                    type="text"
-                    placeholder="e.g. ₹22,00,000"
-                    value={form.ctc}
-                    onChange={onChange('ctc')}
-                    className={`w-full rounded-xl border py-2.5 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-navy-100 ${
-                      errors.ctc ? 'border-danger-400' : 'border-gray-300'
-                    }`}
-                  />
-                </div>
-                {errors.ctc && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.ctc}</p>
-                )}
-              </div>
+              <TextField
+                id="jobRole"
+                label="Job Role"
+                icon={Briefcase}
+                type="text"
+                placeholder="e.g. Senior React Developer"
+                value={form.jobRole}
+                onChange={handleFieldChange('jobRole')}
+                error={errors.jobRole}
+              />
+              <TextField
+                id="ctc"
+                label="CTC"
+                icon={IndianRupee}
+                type="text"
+                placeholder="e.g. ₹22,00,000"
+                value={form.ctc}
+                onChange={handleFieldChange('ctc')}
+                error={errors.ctc}
+              />
             </div>
 
+            {/* Offer ID keeps custom markup: the input shares its row with the Regenerate button. */}
             <div>
               <label htmlFor="offerId" className="mb-1 block text-xs font-medium text-gray-700">
                 Offer ID
@@ -241,7 +304,9 @@ export default function IssueOffer() {
                     id="offerId"
                     type="text"
                     value={form.id}
-                    onChange={onChange('id')}
+                    onChange={handleFieldChange('id')}
+                    aria-invalid={errors.id ? true : undefined}
+                    aria-describedby={errors.id ? 'offerId-error' : undefined}
                     className={`w-full rounded-xl border py-2.5 pl-9 pr-3 font-mono text-sm outline-none focus:ring-2 focus:ring-navy-100 ${
                       errors.id ? 'border-danger-400' : 'border-gray-300'
                     }`}
@@ -251,58 +316,37 @@ export default function IssueOffer() {
                   type="button"
                   variant="outline"
                   icon={RefreshCw}
-                  onClick={() => setForm((p) => ({ ...p, id: generateOfferId() }))}
+                  onClick={() => setForm((prev) => ({ ...prev, id: generateOfferId() }))}
                 >
                   Regenerate
                 </Button>
               </div>
               {errors.id && (
-                <p className="mt-1 text-xs text-danger-500">{errors.id}</p>
+                <p id="offerId-error" className="mt-1 text-xs text-danger-500">
+                  {errors.id}
+                </p>
               )}
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label htmlFor="joiningDate" className="mb-1 block text-xs font-medium text-gray-700">
-                  Joining Date
-                </label>
-                <div className="relative">
-                  <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    id="joiningDate"
-                    type="date"
-                    value={form.joiningDate}
-                    onChange={onChange('joiningDate')}
-                    className={`w-full rounded-xl border py-2.5 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-navy-100 ${
-                      errors.joiningDate ? 'border-danger-400' : 'border-gray-300'
-                    }`}
-                  />
-                </div>
-                {errors.joiningDate && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.joiningDate}</p>
-                )}
-              </div>
-
-              <div>
-                <label htmlFor="expiryDate" className="mb-1 block text-xs font-medium text-gray-700">
-                  Offer Expiry Date
-                </label>
-                <div className="relative">
-                  <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                  <input
-                    id="expiryDate"
-                    type="date"
-                    value={form.expiryDate}
-                    onChange={onChange('expiryDate')}
-                    className={`w-full rounded-xl border py-2.5 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-navy-100 ${
-                      errors.expiryDate ? 'border-danger-400' : 'border-gray-300'
-                    }`}
-                  />
-                </div>
-                {errors.expiryDate && (
-                  <p className="mt-1 text-xs text-danger-500">{errors.expiryDate}</p>
-                )}
-              </div>
+              <TextField
+                id="joiningDate"
+                label="Joining Date"
+                icon={Calendar}
+                type="date"
+                value={form.joiningDate}
+                onChange={handleFieldChange('joiningDate')}
+                error={errors.joiningDate}
+              />
+              <TextField
+                id="expiryDate"
+                label="Offer Expiry Date"
+                icon={Calendar}
+                type="date"
+                value={form.expiryDate}
+                onChange={handleFieldChange('expiryDate')}
+                error={errors.expiryDate}
+              />
             </div>
 
             <div className="flex justify-end pt-2">
@@ -318,75 +362,7 @@ export default function IssueOffer() {
           </form>
         </Card>
 
-        {/* Live Offer Letter Preview */}
-        <Card className="lg:col-span-5 flex flex-col justify-between" gradient>
-          <div>
-            <Card.Header>
-              <div>
-                <Card.Title>Offer Summary Preview</Card.Title>
-                <Card.Description>Live preview of registry entry</Card.Description>
-              </div>
-              <Badge
-                color={profile.approvedByAdmin ? 'success' : 'warning'}
-                size="sm"
-              >
-                {profile.verificationStatus}
-              </Badge>
-            </Card.Header>
-
-            <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-card space-y-4">
-              <div className="flex items-start justify-between border-b border-gray-100 pb-4">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wide text-gray-400">
-                    Issuing Company
-                  </p>
-                  <p className="text-base font-bold text-navy-900">{profile.companyName}</p>
-                  <p className="text-xs text-gray-500">{profile.officialEmail}</p>
-                </div>
-                <span className="rounded-lg bg-navy-50 px-2.5 py-1 font-mono text-xs font-semibold text-navy-700">
-                  {form.id || 'OT-TC-2026'}
-                </span>
-              </div>
-
-              <div className="space-y-2.5 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Candidate</span>
-                  <span className="font-semibold text-navy-900">
-                    {form.candidateName || '—'}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Email</span>
-                  <span className="text-gray-700">{form.candidateEmail || '—'}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Job Role</span>
-                  <span className="font-medium text-navy-900">{form.jobRole || '—'}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Offered CTC</span>
-                  <span className="font-bold text-navy-900">{form.ctc || '—'}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Joining Date</span>
-                  <span className="text-gray-700">
-                    {form.joiningDate ? formatDate(form.joiningDate) : '—'}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-500">Offer Expiry</span>
-                  <span className="text-gray-700">
-                    {form.expiryDate ? formatDate(form.expiryDate) : '—'}
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <p className="mt-4 text-xs text-gray-500">
-            Issued offers receive a unique cryptographic hash so candidates and verifiers can validate authenticity without exposing private salary data publicly.
-          </p>
-        </Card>
+        <OfferSummaryPreview profile={profile} form={form} />
       </div>
     </div>
   );

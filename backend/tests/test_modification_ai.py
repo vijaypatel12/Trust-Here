@@ -1,4 +1,10 @@
-"""Unit tests for Offer Letter Modification Detection (modification_ai)."""
+"""Unit tests for offer-letter modification detection (``app.services.modification_ai``).
+
+Builds real PDFs with PyMuPDF and compares them: identical documents report no
+changes, an edited copy raises text / field / font signals without ever being
+labelled fake or forged, and unreadable inputs produce an error result instead
+of an exception.
+"""
 
 from __future__ import annotations
 

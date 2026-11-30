@@ -19,12 +19,14 @@ DEMO_COMPANY_NAME = "TechCorp Inc."
 
 
 def _find_user(email: str) -> User | None:
+    """Return the user with exactly this email address, or ``None``."""
     return db.session.execute(
         db.select(User).where(User.email == email)
     ).scalar_one_or_none()
 
 
 def _get_or_create_user(email: str, role: str, status: str) -> User:
+    """Return the existing user for ``email`` or create one with the demo password."""
     user = _find_user(email)
     if user is not None:
         return user
@@ -120,7 +122,7 @@ def seed_demo() -> None:
     _get_or_create_user("admin@demo.com", "administrator", "active")
 
     db.session.commit()
-    click.echo("Demo accounts ready (password: %s):" % DEMO_PASSWORD)
+    click.echo(f"Demo accounts ready (password: {DEMO_PASSWORD}):")
     for email, role in (
         ("candidate@demo.com", "candidate"),
         ("hr@demo.com", "hr"),
@@ -131,5 +133,6 @@ def seed_demo() -> None:
 
 
 def register_cli(app: Flask) -> None:
+    """Attach the operator commands to the application's ``flask`` CLI group."""
     app.cli.add_command(create_admin)
     app.cli.add_command(seed_demo)

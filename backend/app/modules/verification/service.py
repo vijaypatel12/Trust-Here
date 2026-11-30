@@ -13,10 +13,11 @@ the canonical offer, and every state change is written as a new append-only
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import uuid
+from datetime import UTC, datetime, timedelta
 
 from flask import current_app
-from sqlalchemy import func
+from sqlalchemy import Select, func
 
 from app.errors import APIError
 from app.extensions import db
@@ -30,6 +31,7 @@ from app.models.verification import (
     VerificationSignal,
 )
 from app.modules.verification import engine
+from app.security.rbac import ADMIN_ROLE
 
 PENDING = "Pending Verification"
 VERIFIED = "Verified"
@@ -51,22 +53,16 @@ DEFAULT_EXPIRY_DAYS = 30
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
-def _norm(value) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip().lower()
-    return cleaned or None
-
-
-def _clean_note(value) -> str | None:
+def _clean_note(value: object) -> str | None:
+    """Return a note stripped of surrounding whitespace, or ``None`` when blank."""
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
     return cleaned or None
 
 
-def latest_status_ids(status: str):
-    """Sub-select of offer ids whose latest verification row is ``status``."""
+def latest_status_ids(status: str) -> Select:
+    """Return a sub-select of offer ids whose latest verification row is ``status``."""
     ranked = (
         db.select(
             OfferVerification.offer_id,
@@ -89,6 +85,7 @@ def latest_status_ids(status: str):
 
 
 def latest_signal(offer: Offer) -> VerificationSignal | None:
+    """Return the most recently persisted signal row for the offer, if any."""
     return db.session.scalar(
         db.select(VerificationSignal)
         .where(VerificationSignal.offer_id == offer.id)
@@ -100,6 +97,7 @@ def latest_signal(offer: Offer) -> VerificationSignal | None:
 
 
 def latest_decision(offer: Offer) -> VerificationDecision | None:
+    """Return the most recent human decision recorded for the offer, if any."""
     return db.session.scalar(
         db.select(VerificationDecision)
         .where(VerificationDecision.offer_id == offer.id)
@@ -111,6 +109,7 @@ def latest_decision(offer: Offer) -> VerificationDecision | None:
 
 
 def has_admin_verify_decision(offer: Offer) -> bool:
+    """Return whether an administrator has ever recorded ``verify`` for the offer."""
     row = db.session.execute(
         db.select(VerificationDecision.id)
         .where(
@@ -127,7 +126,7 @@ def has_admin_verify_decision(offer: Offer) -> bool:
 # Issuer identity
 # --------------------------------------------------------------------------- #
 def issuer_company(user: User) -> Company | None:
-    """The company an active HR / company-admin caller acts for, else ``None``."""
+    """Return the company an active HR / company-admin caller acts for, else ``None``."""
     profile: HRProfile | None = getattr(user, "hr_profile", None)
     if profile is None or profile.status != "active":
         return None
@@ -135,7 +134,7 @@ def issuer_company(user: User) -> Company | None:
 
 
 def company_matches_offer(company: Company | None, offer: Offer) -> bool:
-    """Whether ``company`` may speak for this offer's declared issuer.
+    """Return whether ``company`` may speak for this offer's declared issuer.
 
     A match is the trusted ``company_id``, or the *claimed* declared company
     name equal to the company's registered name. The claim is only ever used to
@@ -145,10 +144,36 @@ def company_matches_offer(company: Company | None, offer: Offer) -> bool:
         return False
     if offer.company_id is not None and company.id == offer.company_id:
         return True
-    declared = _norm(offer.declared_company_name)
+    declared = engine.normalize_text(offer.declared_company_name)
     if declared is None:
         return False
-    return declared in {_norm(company.legal_name), _norm(company.display_name)}
+    return declared in {
+        engine.normalize_text(company.legal_name),
+        engine.normalize_text(company.display_name),
+    }
+
+
+def require_viewable_offer(
+    offer_id: uuid.UUID, user: User, *, allow_owner: bool = True
+) -> Offer:
+    """Return the offer when ``user`` may see it, else raise ``404``.
+
+    An administrator and an active member of the offer's issuing company always
+    qualify; the owning candidate qualifies unless ``allow_owner`` is false.
+    Everyone else gets ``404`` rather than ``403`` so the offer's existence is
+    not disclosed.
+    """
+    offer = db.session.get(Offer, offer_id)
+    if offer is None:
+        raise APIError("not_found", "Offer not found.", 404)
+    if user.role == ADMIN_ROLE:
+        return offer
+    if allow_owner and offer.candidate_user_id == user.id:
+        return offer
+    company = issuer_company(user)
+    if company is not None and company_matches_offer(company, offer):
+        return offer
+    raise APIError("not_found", "Offer not found.", 404)
 
 
 # --------------------------------------------------------------------------- #
@@ -176,8 +201,9 @@ def emit_signal(offer: Offer) -> VerificationSignal:
 # Workflow status
 # --------------------------------------------------------------------------- #
 def _append_status(
-    offer: Offer, status: str, *, actor_user_id, note: str | None
+    offer: Offer, status: str, *, actor_user_id: uuid.UUID | None, note: str | None
 ) -> None:
+    """Add a new append-only workflow status row for the offer to the session."""
     db.session.add(
         OfferVerification(
             offer_id=offer.id,
@@ -205,15 +231,64 @@ def _refresh_trust_score(offer: Offer) -> None:
 # --------------------------------------------------------------------------- #
 # Human decisions
 # --------------------------------------------------------------------------- #
+def _resolve_canonical_offer(offer: Offer, canonical_offer_id: uuid.UUID | None) -> Offer:
+    """Return the offer a ``mark_duplicate`` decision names as the canonical copy.
+
+    The id is mandatory, must not be the offer itself and must exist.
+    """
+    if canonical_offer_id is None:
+        raise APIError(
+            "validation_error",
+            "canonical_offer_id is required to mark a duplicate.",
+            422,
+            {"canonical_offer_id": "required"},
+        )
+    if str(canonical_offer_id) == str(offer.id):
+        raise APIError(
+            "validation_error",
+            "An offer cannot be its own canonical duplicate.",
+            422,
+            {"canonical_offer_id": "invalid"},
+        )
+    canonical = db.session.get(Offer, canonical_offer_id)
+    if canonical is None:
+        raise APIError(
+            "validation_error",
+            "canonical_offer_id does not reference an offer.",
+            422,
+            {"canonical_offer_id": "not found"},
+        )
+    return canonical
+
+
+def _require_verify_preconditions(offer: Offer, note: str | None) -> None:
+    """Raise a 409 listing the preconditions that still block ``verify``."""
+    # Re-read the stored object now: preconditions require the recorded hash
+    # to still match the bytes on disk, so a fresh run is authoritative.
+    signal = emit_signal(offer)
+    missing = engine.evaluate_verify_preconditions(offer, signal, note=note)
+    if missing:
+        raise APIError(
+            "verify_preconditions_failed",
+            "Verification preconditions are not met.",
+            409,
+            {"missing": missing},
+        )
+
+
 def record_decision(
     offer: Offer,
     *,
     decision: str,
     actor: User | None,
     note: str | None = None,
-    canonical_offer_id=None,
+    canonical_offer_id: uuid.UUID | None = None,
 ) -> VerificationDecision:
-    """Record an administrator decision and apply the workflow transition."""
+    """Record an administrator decision and apply the workflow transition.
+
+    ``verify`` and ``reject`` append a new workflow status and refresh the trust
+    score; ``mark_duplicate`` and ``await_issuer`` leave the offer pending.
+    """
     if decision not in DECISION_VALUES:
         raise APIError(
             "validation_error",
@@ -224,30 +299,8 @@ def record_decision(
 
     note = _clean_note(note)
     canonical: Offer | None = None
-
     if decision == "mark_duplicate":
-        if canonical_offer_id is None:
-            raise APIError(
-                "validation_error",
-                "canonical_offer_id is required to mark a duplicate.",
-                422,
-                {"canonical_offer_id": "required"},
-            )
-        if str(canonical_offer_id) == str(offer.id):
-            raise APIError(
-                "validation_error",
-                "An offer cannot be its own canonical duplicate.",
-                422,
-                {"canonical_offer_id": "invalid"},
-            )
-        canonical = db.session.get(Offer, canonical_offer_id)
-        if canonical is None:
-            raise APIError(
-                "validation_error",
-                "canonical_offer_id does not reference an offer.",
-                422,
-                {"canonical_offer_id": "not found"},
-            )
+        canonical = _resolve_canonical_offer(offer, canonical_offer_id)
 
     if decision == "reject" and not note:
         raise APIError(
@@ -258,22 +311,13 @@ def record_decision(
         )
 
     if decision == "verify":
-        # Re-read the stored object now: preconditions require the recorded hash
-        # to still match the bytes on disk, so a fresh run is authoritative.
-        signal = emit_signal(offer)
-        missing = engine.evaluate_verify_preconditions(offer, signal, note=note)
-        if missing:
-            raise APIError(
-                "verify_preconditions_failed",
-                "Verification preconditions are not met.",
-                409,
-                {"missing": missing},
-            )
+        _require_verify_preconditions(offer, note)
 
+    actor_id = actor.id if actor is not None else None
     row = VerificationDecision(
         offer_id=offer.id,
         decision=decision,
-        actor_user_id=actor.id if actor is not None else None,
+        actor_user_id=actor_id,
         actor_kind="administrator",
         note=note,
         canonical_offer_id=canonical.id if canonical is not None else None,
@@ -282,12 +326,7 @@ def record_decision(
 
     status = _DECISION_STATUS.get(decision)
     if status is not None:
-        _append_status(
-            offer,
-            status,
-            actor_user_id=actor.id if actor is not None else None,
-            note=note,
-        )
+        _append_status(offer, status, actor_user_id=actor_id, note=note)
 
     db.session.commit()
     if status is not None:
@@ -362,7 +401,7 @@ def record_issuer_confirmation(
 # Expiry
 # --------------------------------------------------------------------------- #
 def expire_offer(
-    offer: Offer, *, actor_user_id=None, note: str | None = None
+    offer: Offer, *, actor_user_id: uuid.UUID | None = None, note: str | None = None
 ) -> bool:
     """Move a still-pending offer to ``Expired``. Verified offers are kept."""
     status = engine.verification_status(offer)
@@ -390,7 +429,7 @@ def expire_stale_offers(*, older_than_days: int | None = None) -> int:
         if older_than_days is not None
         else current_app.config.get("VERIFICATION_EXPIRY_DAYS", DEFAULT_EXPIRY_DAYS)
     )
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    cutoff = datetime.now(UTC) - timedelta(days=days)
     pending = latest_status_ids(PENDING)
     offers = (
         db.session.execute(

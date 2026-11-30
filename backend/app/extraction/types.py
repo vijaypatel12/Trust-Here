@@ -50,11 +50,18 @@ EXTRACTION_DISCLAIMER = (
     "constitute proof of document authenticity."
 )
 
+_DEFAULT_CONFIDENCE_METHOD = "pymupdf_embedded_text"
+_CONFIDENCE_METHODS: dict[str, str] = {
+    "ocr": "easyocr",
+    "hybrid": "pymupdf+easyocr",
+}
+
 
 class ExtractionError(Exception):
     """Typed failure raised when a document cannot be read or OCR'd."""
 
     def __init__(self, code: str, message: str) -> None:
+        """Store a stable machine-readable ``code`` alongside the human ``message``."""
         super().__init__(message)
         self.code = code
         self.message = message
@@ -95,6 +102,11 @@ class ExtractedField:
     page_number: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-safe primitives.
+
+        ``value`` is the normalized value when one was parsed, otherwise the raw
+        text. ``currency`` and ``pay_period`` appear only for monetary fields.
+        """
         serialized_norm: Any
         if isinstance(self.normalized_value, Decimal):
             serialized_norm = str(self.normalized_value)
@@ -127,6 +139,7 @@ class ValidationIssue:
     severity: str = "error"  # "error" or "warning"
 
     def to_dict(self) -> dict[str, str]:
+        """Serialize the issue to a JSON-safe dict."""
         return {
             "field": self.field,
             "code": self.code,
@@ -150,6 +163,7 @@ class ValidationReport:
     warnings: tuple[ValidationIssue, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the report, including nested issues, to a JSON-safe dict."""
         return {
             "is_valid": self.is_valid,
             "missing_fields": list(self.missing_fields),
@@ -184,12 +198,14 @@ class OfferExtractionOutcome:
     verification_status: str = UNVERIFIED_VERIFICATION_STATUS
 
     def __post_init__(self) -> None:
+        """Reject any attempt to construct an outcome that claims verification."""
         if self.is_verified or self.authenticity_proven:
             raise ValueError("Extracted document data must remain unverified.")
         if self.verification_status != UNVERIFIED_VERIFICATION_STATUS:
             raise ValueError("Extraction cannot assign a verified status.")
 
     def confidence_summary(self) -> dict[str, Any]:
+        """Describe overall and per-field OCR confidence and the extraction method."""
         per_field = {
             key: self.fields[key].confidence if key in self.fields else None
             for key in EXTRACTED_FIELD_KEYS
@@ -200,17 +216,12 @@ class OfferExtractionOutcome:
         return {
             "available": self.ocr_confidence is not None or has_ocr,
             "overall": self.ocr_confidence,
-            "method": (
-                "easyocr"
-                if self.text_source == "ocr"
-                else "pymupdf+easyocr"
-                if self.text_source == "hybrid"
-                else "pymupdf_embedded_text"
-            ),
+            "method": _CONFIDENCE_METHODS.get(self.text_source, _DEFAULT_CONFIDENCE_METHOD),
             "per_field": per_field,
         }
 
     def public_fields_dict(self) -> dict[str, Any]:
+        """Serialize the extracted non-compensation fields."""
         return {
             key: self.fields[key].to_dict()
             for key in NON_COMPENSATION_FIELD_KEYS
@@ -218,6 +229,7 @@ class OfferExtractionOutcome:
         }
 
     def compensation_fields_dict(self) -> dict[str, Any]:
+        """Serialize the extracted compensation fields (restricted data)."""
         return {
             key: self.fields[key].to_dict()
             for key in COMPENSATION_FIELD_KEYS
@@ -225,8 +237,10 @@ class OfferExtractionOutcome:
         }
 
     def to_unverified_payload(self, *, include_compensation: bool = False) -> dict[str, Any]:
-        """Serialize into an API/dispatch payload while enforcing unverified markers
-        and hiding compensation unless explicitly authorized.
+        """Serialize into an API/dispatch payload that is always marked unverified.
+
+        Compensation fields and their confidences are omitted unless
+        ``include_compensation`` is explicitly set.
         """
         fields_payload = self.public_fields_dict()
         if include_compensation:

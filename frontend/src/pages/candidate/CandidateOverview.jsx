@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
 import {
   FileCheck2,
   ShieldCheck,
@@ -24,11 +23,26 @@ import Card from '../../components/Card';
 import Badge from '../../components/Badge';
 import Button from '../../components/Button';
 import OfferDetailsModal from '../../components/candidate/OfferDetailsModal';
+import DataTable from '../../components/common/DataTable';
+import { MASKED_PLACEHOLDER } from '../../components/common/MaskedValue';
+import PageHeader from '../../components/common/PageHeader';
+import StatCard from '../../components/common/StatCard';
+import StatusBadge from '../../components/common/StatusBadge';
+import SummaryPanel from '../../components/common/SummaryPanel';
+import {
+  CHART_AXIS_TICK,
+  CHART_BAR_RADIUS,
+  CHART_COLORS,
+  CHART_GRID_DASH,
+  CHART_MARGIN,
+  CHART_TOOLTIP_STYLE,
+} from '../../components/common/chartTheme';
 import { useAuth } from '../../context/AuthContext';
 import { useCandidate } from '../../context/CandidateContext';
 import { formatDate } from '../../utils/helpers';
 
-const activityData = [
+/** Demo verification activity shown until the analytics API is wired in. */
+const ACTIVITY_DATA = [
   { month: 'Jul', verified: 1, pending: 0 },
   { month: 'Aug', verified: 0, pending: 1 },
   { month: 'Sep', verified: 1, pending: 0 },
@@ -36,13 +50,63 @@ const activityData = [
   { month: 'Nov', verified: 3, pending: 1 },
 ];
 
-const statusBadge = {
-  Verified: 'success',
-  Pending: 'warning',
-  Rejected: 'danger',
-  Expired: 'gray',
-};
+/** Maximum consent requests previewed on the overview. */
+const CONSENT_PREVIEW_LIMIT = 2;
+/** Maximum offers previewed in the "Recent Offers" table. */
+const RECENT_OFFERS_LIMIT = 4;
 
+const RECENT_OFFER_COLUMNS = [
+  { label: 'Company' },
+  { label: 'Job Role' },
+  { label: 'CTC' },
+  { label: 'Upload Date' },
+  { label: 'Status' },
+  { label: 'Action', align: 'right' },
+];
+
+/**
+ * Builds the KPI card definitions from the candidate's offer stats.
+ *
+ * @param {object} stats - Offer statistics from the candidate context.
+ * @returns {Array<{label: string, value: number, subtext: string, icon: import('react').ComponentType, tone: string}>}
+ */
+function buildStatCards(stats) {
+  return [
+    {
+      label: 'Total Offers',
+      value: stats.total,
+      subtext: 'Uploaded documents',
+      icon: FileCheck2,
+      tone: 'navy',
+    },
+    {
+      label: 'Verified Offers',
+      value: stats.verified,
+      subtext: 'Passed AI checks',
+      icon: ShieldCheck,
+      tone: 'success',
+    },
+    {
+      label: 'Pending Offers',
+      value: stats.pending,
+      subtext: 'Awaiting review',
+      icon: Clock,
+      tone: 'warning',
+    },
+    {
+      label: 'Rejected Offers',
+      value: stats.rejected,
+      subtext: 'Flagged as fraudulent',
+      icon: XCircle,
+      tone: 'danger',
+    },
+  ];
+}
+
+/**
+ * Candidate landing dashboard: offer KPIs, verification activity chart,
+ * pending HR consent requests and a privacy-masked list of recent offers.
+ */
 export default function CandidateOverview() {
   const { user } = useAuth();
   const { offers, consents, stats } = useCandidate();
@@ -50,89 +114,34 @@ export default function CandidateOverview() {
   const [showCtc, setShowCtc] = useState(false);
 
   const pendingConsents = consents.filter((c) => c.status === 'Pending');
-
-  const statCards = [
-    {
-      label: 'Total Offers',
-      value: stats.total,
-      subtext: 'Uploaded documents',
-      icon: FileCheck2,
-      bg: 'bg-navy-50',
-      text: 'text-navy-700',
-    },
-    {
-      label: 'Verified Offers',
-      value: stats.verified,
-      subtext: 'Passed AI checks',
-      icon: ShieldCheck,
-      bg: 'bg-success-50',
-      text: 'text-success-600',
-    },
-    {
-      label: 'Pending Offers',
-      value: stats.pending,
-      subtext: 'Awaiting review',
-      icon: Clock,
-      bg: 'bg-warning-50',
-      text: 'text-warning-600',
-    },
-    {
-      label: 'Rejected Offers',
-      value: stats.rejected,
-      subtext: 'Flagged as fraudulent',
-      icon: XCircle,
-      bg: 'bg-danger-50',
-      text: 'text-danger-600',
-    },
-  ];
+  const statCards = buildStatCards(stats);
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-2xl font-bold text-navy-900">Candidate Overview</h1>
-            <Badge color="accent" size="sm">Verified Account</Badge>
-          </div>
-          <p className="mt-1 text-sm text-gray-500">
-            Welcome back, {user?.name || 'Candidate'}. Manage your offer verifications and salary privacy.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <Link to="/candidate/consent">
-            <Button variant="outline" icon={LockKeyhole}>
+      <PageHeader
+        gap="gap-4"
+        title="Candidate Overview"
+        badge={<Badge color="accent" size="sm">Verified Account</Badge>}
+        description={`Welcome back, ${user?.name || 'Candidate'}. Manage your offer verifications and salary privacy.`}
+        actions={
+          <div className="flex items-center gap-3">
+            <Button to="/candidate/consent" variant="outline" icon={LockKeyhole}>
               Consent ({pendingConsents.length})
             </Button>
-          </Link>
-          <Link to="/candidate/upload">
-            <Button variant="primary" icon={Upload}>
+            <Button to="/candidate/upload" variant="primary" icon={Upload}>
               Upload Offer
             </Button>
-          </Link>
-        </div>
-      </div>
+          </div>
+        }
+      />
 
-      {/* Stat Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {statCards.map(({ label, value, subtext, icon: Icon, bg, text }) => (
-          <Card key={label} hover>
-            <div className="flex items-start justify-between">
-              <div>
-                <p className="text-sm font-medium text-gray-500">{label}</p>
-                <p className="mt-1 text-3xl font-bold text-navy-900">{value}</p>
-              </div>
-              <div className={`rounded-xl p-2.5 ${bg}`}>
-                <Icon className={`h-5 w-5 ${text}`} />
-              </div>
-            </div>
-            <p className="mt-3 text-xs text-gray-400">{subtext}</p>
-          </Card>
+        {statCards.map((card) => (
+          <StatCard key={card.label} {...card} />
         ))}
       </div>
 
-      {/* Chart + Pending Consent Requests */}
+      {/* Chart + pending consent requests */}
       <div className="grid gap-6 lg:grid-cols-5">
         <Card className="lg:col-span-3">
           <Card.Header>
@@ -144,72 +153,50 @@ export default function CandidateOverview() {
           </Card.Header>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={activityData} margin={{ top: 5, right: 10, left: -20, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" />
-                <XAxis dataKey="month" tick={{ fontSize: 12 }} stroke="#9ca3af" />
-                <YAxis allowDecimals={false} tick={{ fontSize: 12 }} stroke="#9ca3af" />
-                <Tooltip
-                  contentStyle={{
-                    borderRadius: '12px',
-                    border: '1px solid #e5e7eb',
-                    boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.08)',
-                  }}
-                />
-                <Bar dataKey="verified" name="Verified" fill="#1e3a5f" radius={[6, 6, 0, 0]} />
-                <Bar dataKey="pending" name="Pending" fill="#22b8cf" radius={[6, 6, 0, 0]} />
+              <BarChart data={ACTIVITY_DATA} margin={CHART_MARGIN}>
+                <CartesianGrid strokeDasharray={CHART_GRID_DASH} stroke={CHART_COLORS.grid} />
+                <XAxis dataKey="month" tick={CHART_AXIS_TICK} stroke={CHART_COLORS.axis} />
+                <YAxis allowDecimals={false} tick={CHART_AXIS_TICK} stroke={CHART_COLORS.axis} />
+                <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                <Bar dataKey="verified" name="Verified" fill={CHART_COLORS.navy} radius={CHART_BAR_RADIUS} />
+                <Bar dataKey="pending" name="Pending" fill={CHART_COLORS.accent} radius={CHART_BAR_RADIUS} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </Card>
 
-        {/* Consent Requests Quick Panel */}
-        <Card className="lg:col-span-2 flex flex-col justify-between">
-          <div>
-            <Card.Header>
-              <div>
-                <Card.Title>Consent Requests</Card.Title>
-                <Card.Description>HR salary access requests</Card.Description>
-              </div>
-              <Badge color={pendingConsents.length > 0 ? 'warning' : 'success'} size="sm">
-                {pendingConsents.length} Pending
-              </Badge>
-            </Card.Header>
-
-            {pendingConsents.length === 0 ? (
-              <div className="rounded-xl bg-gray-50 p-6 text-center text-sm text-gray-500">
-                No pending HR permission requests. Your compensation data remains private.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {pendingConsents.slice(0, 2).map((req) => (
-                  <div
-                    key={req.id}
-                    className="rounded-xl border border-gray-100 bg-gray-50/80 p-3.5"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="text-sm font-semibold text-navy-900">{req.companyName}</p>
-                        <p className="text-xs text-gray-500">
-                          {req.hrName} · {req.requestedScope}
-                        </p>
-                      </div>
-                      <Badge color="warning" size="sm">Pending</Badge>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <Link to="/candidate/consent" className="mt-4 block">
-            <Button variant="secondary" className="w-full" iconRight={ArrowRight}>
-              Manage Compensation Consent
-            </Button>
-          </Link>
-        </Card>
+        <SummaryPanel
+          className="lg:col-span-2"
+          title="Consent Requests"
+          description="HR salary access requests"
+          aside={
+            <Badge color={pendingConsents.length > 0 ? 'warning' : 'success'} size="sm">
+              {pendingConsents.length} Pending
+            </Badge>
+          }
+          linkTo="/candidate/consent"
+          linkLabel="Manage Compensation Consent"
+        >
+          {pendingConsents.length === 0 ? (
+            <div className="rounded-xl bg-gray-50 p-6 text-center text-sm text-gray-500">
+              No pending HR permission requests. Your compensation data remains private.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {pendingConsents.slice(0, CONSENT_PREVIEW_LIMIT).map((req) => (
+                <SummaryPanel.Item
+                  key={req.id}
+                  title={req.companyName}
+                  subtitle={`${req.hrName} · ${req.requestedScope}`}
+                  badge={<Badge color="warning" size="sm">Pending</Badge>}
+                />
+              ))}
+            </div>
+          )}
+        </SummaryPanel>
       </div>
 
-      {/* Recent Offers Preview */}
+      {/* Recent offers preview */}
       <Card padding="p-0">
         <div className="flex flex-wrap items-center justify-between gap-3 p-6 pb-4">
           <div>
@@ -227,54 +214,32 @@ export default function CandidateOverview() {
             >
               {showCtc ? 'Hide CTC' : 'Show CTC'}
             </Button>
-            <Link to="/candidate/offers">
-              <Button variant="ghost" size="sm" iconRight={ArrowRight}>
-                View All
-              </Button>
-            </Link>
+            <Button to="/candidate/offers" variant="ghost" size="sm" iconRight={ArrowRight}>
+              View All
+            </Button>
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-y border-gray-100 bg-gray-50 text-xs font-semibold uppercase tracking-wider text-gray-500">
-              <tr>
-                <th className="px-6 py-3">Company</th>
-                <th className="px-6 py-3">Job Role</th>
-                <th className="px-6 py-3">CTC</th>
-                <th className="px-6 py-3">Upload Date</th>
-                <th className="px-6 py-3">Status</th>
-                <th className="px-6 py-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
-              {offers.slice(0, 4).map((offer) => (
-                <tr key={offer.id} className="transition-colors hover:bg-gray-50/80">
-                  <td className="px-6 py-3.5 font-medium text-navy-900">{offer.companyName}</td>
-                  <td className="px-6 py-3.5 text-gray-600">{offer.jobRole}</td>
-                  <td className="px-6 py-3.5 font-mono text-gray-700">
-                    {showCtc ? offer.ctc : '••••••••'}
-                  </td>
-                  <td className="px-6 py-3.5 text-gray-500">{formatDate(offer.uploadDate)}</td>
-                  <td className="px-6 py-3.5">
-                    <Badge color={statusBadge[offer.status]} dot size="sm">
-                      {offer.status}
-                    </Badge>
-                  </td>
-                  <td className="px-6 py-3.5 text-right">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setSelectedOffer(offer)}
-                    >
-                      View Details
-                    </Button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <DataTable columns={RECENT_OFFER_COLUMNS} embedded>
+          {offers.slice(0, RECENT_OFFERS_LIMIT).map((offer) => (
+            <DataTable.Row key={offer.id}>
+              <td className="px-6 py-3.5 font-medium text-navy-900">{offer.companyName}</td>
+              <td className="px-6 py-3.5 text-gray-600">{offer.jobRole}</td>
+              <td className="px-6 py-3.5 font-mono text-gray-700">
+                {showCtc ? offer.ctc : MASKED_PLACEHOLDER}
+              </td>
+              <td className="px-6 py-3.5 text-gray-500">{formatDate(offer.uploadDate)}</td>
+              <td className="px-6 py-3.5">
+                <StatusBadge status={offer.status} />
+              </td>
+              <td className="px-6 py-3.5 text-right">
+                <Button variant="ghost" size="sm" onClick={() => setSelectedOffer(offer)}>
+                  View Details
+                </Button>
+              </td>
+            </DataTable.Row>
+          ))}
+        </DataTable>
       </Card>
 
       <OfferDetailsModal

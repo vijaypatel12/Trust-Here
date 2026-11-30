@@ -8,44 +8,42 @@ issuing final fraud report decisions, and querying append-only audit logs.
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from flask import Blueprint, Response, jsonify, request
 
 from app.audit import record
-from app.errors import APIError
 from app.extensions import db
 from app.models.audit import AuditLog
 from app.models.fraud import FRAUD_CATEGORIES, FRAUD_STATUSES, FRAUD_TARGET_TYPES
+from app.modules._validation import choice_query_arg, int_query_arg, json_body
 from app.modules.fraud import service as fraud_service
-from app.modules.fraud.validators import (
-    json_body,
-    validate_fraud_decision,
-    validate_investigate_payload,
-)
+from app.modules.fraud.validators import validate_fraud_decision, validate_investigate_payload
 from app.security.rbac import ADMIN_ROLE, current_user, require_roles
 
 bp = Blueprint("admin", __name__)
 
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
+AUDIT_DEFAULT_LIMIT = 50
+AUDIT_MAX_LIMIT = 200
+MAX_OFFSET = 1_000_000
+AUDIT_OUTCOMES = frozenset({"allow", "deny"})
 
 
-def _int_arg(name: str, default: int, *, maximum: int = MAX_LIMIT) -> int:
-    """Parse and clamp a non-negative integer query parameter."""
-    raw = request.args.get(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        raise APIError(
-            "validation_error", f"{name} must be an integer.", 422, {name: "invalid"}
-        ) from None
-    if value < 0:
-        raise APIError(
-            "validation_error", f"{name} must not be negative.", 422, {name: "invalid"}
-        )
-    return min(value, maximum)
+def _serialize_audit_log(row: AuditLog) -> dict[str, Any]:
+    """Return the JSON-ready representation of one audit log entry."""
+    return {
+        "id": str(row.id),
+        "actor_user_id": str(row.actor_user_id) if row.actor_user_id else None,
+        "action": row.action,
+        "resource_type": row.resource_type,
+        "resource_id": row.resource_id,
+        "outcome": row.outcome,
+        "metadata": dict(row.metadata_json or {}),
+        "ip_address": str(row.ip_address) if row.ip_address is not None else None,
+        "created_at": row.created_at.isoformat(),
+    }
 
 
 @bp.get("/fraud-reports")
@@ -58,42 +56,23 @@ def admin_fraud_dashboard() -> Response:
         category: Optional filter matching a value in ``FRAUD_CATEGORIES``.
         target_type: Optional filter matching a value in ``FRAUD_TARGET_TYPES``.
         limit: Optional page size (default ``DEFAULT_LIMIT``, max ``MAX_LIMIT``).
-        offset: Optional pagination offset (default ``0``, max ``1_000_000``).
+        offset: Optional pagination offset (default ``0``, max ``MAX_OFFSET``).
 
     Returns:
         JSON response containing ``data`` with the filtered fraud report queue
         and status summary counts. Raises ``APIError`` (422) on invalid filters
         or pagination parameters.
     """
-    status_filter = request.args.get("status")
-    if status_filter is not None and status_filter not in FRAUD_STATUSES:
-        raise APIError(
-            "validation_error",
-            "Unknown fraud report status filter.",
-            422,
-            {"status": "unsupported"},
-        )
+    status_filter = choice_query_arg(
+        "status", FRAUD_STATUSES, "Unknown fraud report status filter."
+    )
+    category_filter = choice_query_arg("category", FRAUD_CATEGORIES, "Unknown category filter.")
+    target_type_filter = choice_query_arg(
+        "target_type", FRAUD_TARGET_TYPES, "Unknown target_type filter."
+    )
 
-    category_filter = request.args.get("category")
-    if category_filter is not None and category_filter not in FRAUD_CATEGORIES:
-        raise APIError(
-            "validation_error",
-            "Unknown category filter.",
-            422,
-            {"category": "unsupported"},
-        )
-
-    target_type_filter = request.args.get("target_type")
-    if target_type_filter is not None and target_type_filter not in FRAUD_TARGET_TYPES:
-        raise APIError(
-            "validation_error",
-            "Unknown target_type filter.",
-            422,
-            {"target_type": "unsupported"},
-        )
-
-    limit = _int_arg("limit", DEFAULT_LIMIT)
-    offset = _int_arg("offset", 0, maximum=1_000_000)
+    limit = int_query_arg("limit", DEFAULT_LIMIT, maximum=MAX_LIMIT)
+    offset = int_query_arg("offset", 0, maximum=MAX_OFFSET)
 
     dashboard = fraud_service.list_admin_dashboard(
         status_filter=status_filter,
@@ -195,8 +174,9 @@ def admin_audit_logs() -> Response:
         resource_type: Optional exact-match filter on ``AuditLog.resource_type``.
         resource_id: Optional exact-match filter on ``AuditLog.resource_id``.
         outcome: Optional filter accepting ``"allow"`` or ``"deny"``.
-        limit: Optional page size (default ``50``, max ``200``).
-        offset: Optional pagination offset (default ``0``, max ``1_000_000``).
+        limit: Optional page size (default ``AUDIT_DEFAULT_LIMIT``, max
+            ``AUDIT_MAX_LIMIT``).
+        offset: Optional pagination offset (default ``0``, max ``MAX_OFFSET``).
 
     Returns:
         JSON response containing ``data`` with ``logs``, ``limit``, and
@@ -207,8 +187,8 @@ def admin_audit_logs() -> Response:
     resource_type = request.args.get("resource_type")
     resource_id = request.args.get("resource_id")
     outcome = request.args.get("outcome")
-    limit = _int_arg("limit", 50, maximum=200)
-    offset = _int_arg("offset", 0, maximum=1_000_000)
+    limit = int_query_arg("limit", AUDIT_DEFAULT_LIMIT, maximum=AUDIT_MAX_LIMIT)
+    offset = int_query_arg("offset", 0, maximum=MAX_OFFSET)
 
     filters = []
     if action_filter:
@@ -217,7 +197,7 @@ def admin_audit_logs() -> Response:
         filters.append(AuditLog.resource_type == resource_type.strip())
     if resource_id:
         filters.append(AuditLog.resource_id == resource_id.strip())
-    if outcome in {"allow", "deny"}:
+    if outcome in AUDIT_OUTCOMES:
         filters.append(AuditLog.outcome == outcome)
 
     rows = (
@@ -241,24 +221,7 @@ def admin_audit_logs() -> Response:
     return jsonify(
         {
             "data": {
-                "logs": [
-                    {
-                        "id": str(row.id),
-                        "actor_user_id": (
-                            str(row.actor_user_id) if row.actor_user_id else None
-                        ),
-                        "action": row.action,
-                        "resource_type": row.resource_type,
-                        "resource_id": row.resource_id,
-                        "outcome": row.outcome,
-                        "metadata": dict(row.metadata_json or {}),
-                        "ip_address": (
-                            str(row.ip_address) if row.ip_address is not None else None
-                        ),
-                        "created_at": row.created_at.isoformat(),
-                    }
-                    for row in rows
-                ],
+                "logs": [_serialize_audit_log(row) for row in rows],
                 "limit": limit,
                 "offset": offset,
             }

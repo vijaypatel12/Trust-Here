@@ -2,107 +2,84 @@
 
 Implements the ingest sequence from the architecture (PROJECT_ARCHITECTURE.md
 §8.2): read a bounded stream, compute SHA-256 while streaming, sniff the PDF
-magic bytes, persist the bytes through the storage port, then insert the offer
-and its initial verification row in a single transaction. If the database write
-fails, the stored object is deleted so the store never holds orphaned bytes.
+magic bytes (:mod:`app.modules._uploads`), persist the bytes through the
+storage port, then insert the offer and its initial verification row in a single
+transaction. If the database write fails, the stored object is deleted so the
+store never holds orphaned bytes.
 """
 
-import hashlib
-import tempfile
 import uuid
+from datetime import date
 from typing import BinaryIO
 
 from flask import current_app
+from werkzeug.datastructures import FileStorage
 
 from app.errors import APIError
 from app.extensions import db
+from app.models.identity import User
 from app.models.offers import Offer, OfferVerification
+from app.modules._uploads import UploadErrors, buffer_upload
+from app.modules.trust_score import service as trust_score_service
+from app.modules.verification.service import emit_signal
 from app.storage import get_document_store
 
 _PDF_MAGIC = b"%PDF-"
-_SNIFF_BYTES = 8
-_CHUNK_SIZE = 256 * 1024
-# Spill to a real temp file past 1 MB so a large upload never sits fully in RAM.
-_SPOOL_MAX_BYTES = 1024 * 1024
 
 INITIAL_VERIFICATION_STATUS = "Pending Verification"
 INITIAL_OFFER_STATUS = "Offered"
 
 
-def _rewind(file_storage) -> None:
-    stream = getattr(file_storage, "stream", None)
-    try:
-        stream.seek(0)
-    except (AttributeError, OSError):
-        # A non-seekable stream is already at the start of the body.
-        pass
+def _buffer_upload(file_storage: FileStorage) -> tuple[str, int, BinaryIO]:
+    """Read a PDF upload once and return ``(sha256_hex, byte_size, buffer)``.
 
-
-def _buffer_upload(file_storage) -> tuple[str, int, BinaryIO]:
-    """Read the upload once and return ``(sha256_hex, byte_size, buffer)``.
-
-    The bytes are spooled to a temporary buffer so they can be inspected before
-    anything is persisted, and so the same buffer can be streamed to the store.
+    The caller owns the returned buffer and must close it.
     """
     max_bytes = int(current_app.config["MAX_UPLOAD_BYTES"])
-    digest = hashlib.sha256()
-    size = 0
-    head = b""
-
-    buffer = tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES, mode="w+b")
-    try:
-        _rewind(file_storage)
-        while True:
-            chunk = file_storage.stream.read(_CHUNK_SIZE)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > max_bytes:
-                raise APIError(
-                    "payload_too_large",
-                    f"The offer letter must not exceed {max_bytes} bytes.",
-                    413,
-                    {"file": "file exceeds the maximum allowed size"},
-                )
-            if len(head) < _SNIFF_BYTES:
-                head += chunk[: _SNIFF_BYTES - len(head)]
-            digest.update(chunk)
-            buffer.write(chunk)
-
-        if size == 0:
-            raise APIError(
+    return buffer_upload(
+        file_storage,
+        max_bytes=max_bytes,
+        magic_prefixes=(_PDF_MAGIC,),
+        errors=UploadErrors(
+            too_large=APIError(
+                "payload_too_large",
+                f"The offer letter must not exceed {max_bytes} bytes.",
+                413,
+                {"file": "file exceeds the maximum allowed size"},
+            ),
+            empty=APIError(
                 "validation_error",
                 "The uploaded file is empty.",
                 422,
                 {"file": "file is empty"},
-            )
-        if not head.startswith(_PDF_MAGIC):
-            raise APIError(
+            ),
+            wrong_type=APIError(
                 "unsupported_file_type",
                 "The file is not a valid PDF.",
                 415,
                 {"file": "file content does not match a PDF"},
-            )
-
-        buffer.seek(0)
-        return digest.hexdigest(), size, buffer
-    except Exception:
-        buffer.close()
-        raise
+            ),
+        ),
+    )
 
 
-def ingest_offer(
+def ingest_offer(  # noqa: PLR0913 - keyword-only; one argument per validated upload field
     *,
-    uploader,
-    file_storage,
+    uploader: User,
+    file_storage: FileStorage,
     filename: str,
     content_type: str,
     role_title: str,
-    issued_on,
+    issued_on: date | None,
     declared_company_name: str | None = None,
     declared_candidate_name: str | None = None,
 ) -> Offer:
-    """Store one offer letter and return the created :class:`Offer`."""
+    """Store one offer letter and return the created :class:`Offer`.
+
+    The document is stored first and the database rows second; if the database
+    write fails the stored object is deleted again. The first verification
+    signal and the baseline trust score are recorded once the offer exists.
+    """
     digest_hex, size, buffer = _buffer_upload(file_storage)
 
     store = get_document_store()
@@ -147,9 +124,6 @@ def ingest_offer(
 
     # Produce the first deterministic signal set for the review queue. Rules
     # only flag; this never changes the offer's verification status.
-    from app.modules.trust_score import service as trust_score_service
-    from app.modules.verification.service import emit_signal
-
     emit_signal(offer)
     # Snapshot the initial trust score so the offer has a baseline to compare
     # against once its verification status changes.

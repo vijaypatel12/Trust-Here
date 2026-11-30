@@ -1,167 +1,117 @@
 import { useState } from 'react';
-import { User, LockKeyhole, Bell, CheckCircle2 } from 'lucide-react';
+import { User, LockKeyhole, Bell } from 'lucide-react';
 import Card from '../../components/Card';
 import Button from '../../components/Button';
+import IconCardHeader from '../../components/common/IconCardHeader';
+import PageHeader from '../../components/common/PageHeader';
+import SuccessBanner from '../../components/common/SuccessBanner';
+import TextField from '../../components/common/TextField';
+import ToggleSetting from '../../components/common/ToggleSetting';
+import useTimedMessage from '../../components/common/useTimedMessage';
 import { useAuth } from '../../context/AuthContext';
 
+/** How long the "saved" confirmation stays visible, in milliseconds. */
+const SAVED_MESSAGE_DURATION_MS = 3000;
+const SAVED_MESSAGE = 'Preferences saved locally (API-ready for Flask profile endpoint).';
+
+/** Demo profile values used when the signed-in user has no value for a field. */
+const DEMO_PROFILE = Object.freeze({
+  name: 'Priya Sharma',
+  email: 'candidate@demo.com',
+  college: 'IIT Delhi',
+});
+
+/**
+ * Candidate profile, compensation privacy and alert preferences. Values are
+ * kept in local state only.
+ */
 export default function CandidateSettings() {
   const { user } = useAuth();
 
   const [profile, setProfile] = useState({
-    name: user?.name || 'Priya Sharma',
-    email: user?.email || 'candidate@demo.com',
-    college: user?.college || 'IIT Delhi',
+    name: user?.name || DEMO_PROFILE.name,
+    email: user?.email || DEMO_PROFILE.email,
+    college: user?.college || DEMO_PROFILE.college,
   });
   const [privacy, setPrivacy] = useState({
     requireExplicitConsent: true,
     maskCtcByDefault: true,
     emailAlerts: true,
   });
-  const [saved, setSaved] = useState(false);
+  const [savedMsg, showSavedMsg] = useTimedMessage(SAVED_MESSAGE_DURATION_MS);
+
+  const setProfileField = (field) => (e) =>
+    setProfile((prev) => ({ ...prev, [field]: e.target.value }));
+  const setPrivacyField = (field) => (value) =>
+    setPrivacy((prev) => ({ ...prev, [field]: value }));
 
   const handleSave = (e) => {
     e.preventDefault();
-    setSaved(true);
-    setTimeout(() => setSaved(false), 3000);
+    showSavedMsg(SAVED_MESSAGE);
   };
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-navy-900">Settings</h1>
-        <p className="mt-1 text-sm text-gray-500">
-          Manage your candidate profile, default compensation privacy rules, and alerts.
-        </p>
-      </div>
+      <PageHeader
+        title="Settings"
+        description="Manage your candidate profile, default compensation privacy rules, and alerts."
+      />
 
-      {saved && (
-        <div className="flex items-center gap-2 rounded-xl border border-success-200 bg-success-50 px-4 py-3 text-sm text-success-600">
-          <CheckCircle2 className="h-4 w-4" />
-          Preferences saved locally (API-ready for Flask profile endpoint).
-        </div>
-      )}
+      <SuccessBanner emphasis={false}>{savedMsg}</SuccessBanner>
 
       <form onSubmit={handleSave} className="grid gap-6 lg:grid-cols-2">
-        {/* Profile */}
         <Card>
-          <Card.Header>
-            <div className="flex items-center gap-2.5">
-              <div className="rounded-xl bg-navy-50 p-2 text-navy-700">
-                <User className="h-5 w-5" />
-              </div>
-              <div>
-                <Card.Title>Profile Information</Card.Title>
-                <Card.Description>Your verified candidate details</Card.Description>
-              </div>
-            </div>
-          </Card.Header>
+          <IconCardHeader
+            icon={User}
+            title="Profile Information"
+            description="Your verified candidate details"
+          />
 
           <div className="space-y-4">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-gray-700">Full Name</label>
-              <input
-                type="text"
-                value={profile.name}
-                onChange={(e) => setProfile((p) => ({ ...p, name: e.target.value }))}
-                className="w-full rounded-xl border border-gray-300 px-3.5 py-2.5 text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-gray-700">Email</label>
-              <input
-                type="email"
-                value={profile.email}
-                disabled
-                className="w-full rounded-xl border border-gray-200 bg-gray-100 px-3.5 py-2.5 text-sm text-gray-500"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-gray-700">College / University</label>
-              <input
-                type="text"
-                value={profile.college}
-                onChange={(e) => setProfile((p) => ({ ...p, college: e.target.value }))}
-                className="w-full rounded-xl border border-gray-300 px-3.5 py-2.5 text-sm outline-none focus:border-navy-400 focus:ring-2 focus:ring-navy-100"
-              />
-            </div>
+            <TextField
+              label="Full Name"
+              type="text"
+              value={profile.name}
+              onChange={setProfileField('name')}
+            />
+            <TextField label="Email" type="email" value={profile.email} disabled />
+            <TextField
+              label="College / University"
+              type="text"
+              value={profile.college}
+              onChange={setProfileField('college')}
+            />
           </div>
         </Card>
 
-        {/* Privacy & Notifications */}
         <Card className="flex flex-col justify-between">
           <div>
-            <Card.Header>
-              <div className="flex items-center gap-2.5">
-                <div className="rounded-xl bg-navy-50 p-2 text-navy-700">
-                  <LockKeyhole className="h-5 w-5" />
-                </div>
-                <div>
-                  <Card.Title>Privacy &amp; Notifications</Card.Title>
-                  <Card.Description>Compensation &amp; security preferences</Card.Description>
-                </div>
-              </div>
-            </Card.Header>
+            <IconCardHeader
+              icon={LockKeyhole}
+              title="Privacy & Notifications"
+              description="Compensation & security preferences"
+            />
 
             <div className="space-y-4">
-              <label className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4 cursor-pointer">
-                <div>
-                  <p className="text-sm font-semibold text-navy-900">
-                    Require Explicit Consent for CTC Access
-                  </p>
-                  <p className="text-xs text-gray-500">
-                    Block all external HR compensation lookups unless manually approved.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={privacy.requireExplicitConsent}
-                  onChange={(e) =>
-                    setPrivacy((p) => ({ ...p, requireExplicitConsent: e.target.checked }))
-                  }
-                  className="mt-1 h-4 w-4 rounded border-gray-300 text-navy-600"
-                />
-              </label>
-
-              <label className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4 cursor-pointer">
-                <div>
-                  <p className="text-sm font-semibold text-navy-900">
-                    Mask CTC in Tables by Default
-                  </p>
-                  <p className="text-xs text-gray-500">
-                    Keep salary numbers hidden until you click the reveal icon.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={privacy.maskCtcByDefault}
-                  onChange={(e) =>
-                    setPrivacy((p) => ({ ...p, maskCtcByDefault: e.target.checked }))
-                  }
-                  className="mt-1 h-4 w-4 rounded border-gray-300 text-navy-600"
-                />
-              </label>
-
-              <label className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4 cursor-pointer">
-                <div className="flex items-start gap-2">
-                  <Bell className="mt-0.5 h-4 w-4 text-navy-600 shrink-0" />
-                  <div>
-                    <p className="text-sm font-semibold text-navy-900">
-                      Verification &amp; Consent Alerts
-                    </p>
-                    <p className="text-xs text-gray-500">
-                      Notify immediately when an HR team requests salary access.
-                    </p>
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={privacy.emailAlerts}
-                  onChange={(e) =>
-                    setPrivacy((p) => ({ ...p, emailAlerts: e.target.checked }))
-                  }
-                  className="mt-1 h-4 w-4 rounded border-gray-300 text-navy-600"
-                />
-              </label>
+              <ToggleSetting
+                title="Require Explicit Consent for CTC Access"
+                description="Block all external HR compensation lookups unless manually approved."
+                checked={privacy.requireExplicitConsent}
+                onChange={setPrivacyField('requireExplicitConsent')}
+              />
+              <ToggleSetting
+                title="Mask CTC in Tables by Default"
+                description="Keep salary numbers hidden until you click the reveal icon."
+                checked={privacy.maskCtcByDefault}
+                onChange={setPrivacyField('maskCtcByDefault')}
+              />
+              <ToggleSetting
+                icon={Bell}
+                title="Verification & Consent Alerts"
+                description="Notify immediately when an HR team requests salary access."
+                checked={privacy.emailAlerts}
+                onChange={setPrivacyField('emailAlerts')}
+              />
             </div>
           </div>
 

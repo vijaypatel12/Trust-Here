@@ -1,11 +1,15 @@
-from flask import has_request_context, request
-from flask import current_app
+"""Best-effort writer for the append-only audit log."""
+
+import uuid
+
+from flask import current_app, has_request_context, request
 
 from app.extensions import db
 from app.models.audit import AuditLog
 
 
 def _client_ip() -> str | None:
+    """Return the caller's address, preferring the first ``X-Forwarded-For`` hop."""
     if not has_request_context():
         return None
     forwarded = request.headers.get("X-Forwarded-For")
@@ -14,11 +18,11 @@ def _client_ip() -> str | None:
     return request.remote_addr
 
 
-def record(
+def record(  # noqa: PLR0913 - keyword-only audit fields; signature is used app-wide
     action: str,
     outcome: str,
     *,
-    actor_user_id=None,
+    actor_user_id: uuid.UUID | None = None,
     resource_type: str = "user",
     resource_id: str | None = None,
     metadata: dict | None = None,

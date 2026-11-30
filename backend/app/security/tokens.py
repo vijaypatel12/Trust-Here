@@ -1,3 +1,5 @@
+"""Hashing helper for refresh tokens stored at rest."""
+
 import hashlib
 
 

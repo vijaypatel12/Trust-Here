@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from app.errors import APIError
 from app.security.rbac import require_auth
@@ -13,7 +13,7 @@ bp = Blueprint("scam_alert", __name__)
 
 @bp.post("/analyze")
 @require_auth()
-def analyze_scam_signals():
+def analyze_scam_signals() -> tuple[Response, int]:
     """Analyze pasted offer/recruiter text for suspicious recruitment signals."""
     if not request.is_json:
         raise APIError("bad_request", "Request body must be JSON.", 400)

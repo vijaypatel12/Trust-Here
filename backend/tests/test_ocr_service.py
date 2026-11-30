@@ -1,9 +1,19 @@
-"""Unit tests for backend/app/services/ocr/."""
+"""Unit tests for the OCR service in ``app/services/ocr``.
+
+Covers text and field extraction from a digital (text-layer) PDF, CTC and date
+normalisation, the Tesseract fallback for scanned PDFs including the
+low-confidence flag, and graceful failure for missing, empty and corrupt files
+and for a missing OCR toolchain. Tesseract and Poppler are stubbed, so no
+external binary is needed.
+"""
 
 from __future__ import annotations
 
 import io
+from types import SimpleNamespace
+
 import pymupdf
+import pytest
 from PIL import Image, ImageDraw
 
 from app.services.ocr import extract_fields, extract_text, process_offer_pdf
@@ -66,13 +76,28 @@ def test_digital_pdf_extracts_text_and_fields(tmp_path):
     assert res["fields"]["expiry_date"]["value"] is None
 
 
-def test_ctc_and_date_normalization():
-    assert _normalize_ctc("6 LPA") == 600000.0
-    assert _normalize_ctc("6,00,000") == 600000.0
-    assert _normalize_ctc("INR 6.5 lakh") == 650000.0
-    assert _normalize_date("12 March 2026") == "2026-03-12"
-    assert _normalize_date("15-05-2026") == "2026-05-15"
-    assert _normalize_date("2026/06/01") == "2026-06-01"
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("6 LPA", 600000.0),
+        ("6,00,000", 600000.0),
+        ("INR 6.5 lakh", 650000.0),
+    ],
+)
+def test_ctc_is_normalized_to_an_annual_rupee_amount(raw, expected):
+    assert _normalize_ctc(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("12 March 2026", "2026-03-12"),
+        ("15-05-2026", "2026-05-15"),
+        ("2026/06/01", "2026-06-01"),
+    ],
+)
+def test_date_is_normalized_to_iso_format(raw, expected):
+    assert _normalize_date(raw) == expected
 
 
 def test_scanned_pdf_ocr_fallback_and_low_confidence_flag(tmp_path, monkeypatch):
@@ -85,8 +110,10 @@ def test_scanned_pdf_ocr_fallback_and_low_confidence_flag(tmp_path, monkeypatch)
     )
 
     class _FakeTess:
-        class pytesseract:
-            tesseract_cmd = "tesseract"
+        """Stands in for the ``pytesseract`` module used by the PDF processor."""
+
+        # Mirrors the real ``pytesseract.pytesseract.tesseract_cmd`` setting.
+        pytesseract = SimpleNamespace(tesseract_cmd="tesseract")
 
         @staticmethod
         def get_languages(config=""):
@@ -109,7 +136,7 @@ def test_scanned_pdf_ocr_fallback_and_low_confidence_flag(tmp_path, monkeypatch)
     assert res["average_confidence"] is not None and res["average_confidence"] < 0.6
 
 
-def test_corrupted_empty_missing_and_missing_tesseract_handled_gracefully(tmp_path, monkeypatch):
+def test_corrupted_empty_missing_and_missing_poppler_handled_gracefully(tmp_path, monkeypatch):
     missing = tmp_path / "nope.pdf"
     assert extract_text(missing)["status"] == "failed"
 
@@ -123,7 +150,11 @@ def test_corrupted_empty_missing_and_missing_tesseract_handled_gracefully(tmp_pa
 
     scanned = tmp_path / "scan.pdf"
     _make_scanned_pdf(scanned)
-    monkeypatch.setattr("app.services.ocr.pdf_processor.convert_from_path", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("poppler not found")))
+
+    def _poppler_missing(*args, **kwargs):
+        raise RuntimeError("poppler not found")
+
+    monkeypatch.setattr("app.services.ocr.pdf_processor.convert_from_path", _poppler_missing)
     err_res = process_offer_pdf(scanned)
     assert err_res["status"] == "failed"
     assert "poppler" in err_res["warnings"][0].lower()

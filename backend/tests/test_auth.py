@@ -9,17 +9,30 @@ from app.extensions import db
 from app.models.audit import AuditLog
 from app.models.identity import User
 from app.models.tokens import RefreshToken
+from tests.helpers import PASSWORD, bearer, user_by_email
 
 CAND = "candidate@example.com"
-PW = "StrongPassw0rd!"
 ADMIN_PW = "AdminPassw0rd!"
 REFRESH_PATH = "/api/v1/auth"
 
+# A valid HR sign-up: the mailbox is on the company's own domain.
+HR_SIGNUP = {
+    "role": "hr",
+    "email": "hr@acme.com",
+    "company_legal_name": "Acme Inc",
+    "company_domain": "acme.com",
+}
+
 
 def register(client, **overrides):
+    """Register via the public endpoint and return the raw response.
+
+    Unlike ``tests.helpers.register_user`` this does not require success, so it
+    also serves the validation and rejection tests.
+    """
     body = {
         "email": CAND,
-        "password": PW,
+        "password": PASSWORD,
         "role": "candidate",
         "display_name": "Test Candidate",
     }
@@ -27,14 +40,8 @@ def register(client, **overrides):
     return client.post("/api/v1/auth/register", json=body)
 
 
-def login(client, email=CAND, password=PW):
-    return client.post(
-        "/api/v1/auth/login", json={"email": email, "password": password}
-    )
-
-
-def bearer(token):
-    return {"Authorization": f"Bearer {token}"}
+def login(client, email=CAND, password=PASSWORD):
+    return client.post("/api/v1/auth/login", json={"email": email, "password": password})
 
 
 def provision_admin(email="admin@offertrust.local", password=ADMIN_PW):
@@ -47,8 +54,7 @@ def provision_admin(email="admin@offertrust.local", password=ADMIN_PW):
 
 
 def set_user_status(email, status):
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.status = status
+    user_by_email(email).status = status
     db.session.commit()
 
 
@@ -73,10 +79,10 @@ def test_register_candidate_succeeds(client):
 
 def test_register_hashes_password(client):
     register(client)
-    user = db.session.execute(db.select(User).where(User.email == CAND)).scalar_one()
-    assert user.password_hash != PW
+    user = user_by_email(CAND)
+    assert user.password_hash != PASSWORD
     assert user.password_hash.startswith(("pbkdf2:", "scrypt:"))
-    assert user.check_password(PW) is True
+    assert user.check_password(PASSWORD) is True
 
 
 def test_register_rejects_duplicate_email(client):
@@ -125,25 +131,13 @@ def test_register_hr_requires_company_fields(client):
 
 
 def test_register_hr_rejects_foreign_domain(client):
-    resp = register(
-        client,
-        role="hr",
-        email="hr@evil.com",
-        company_legal_name="Acme Inc",
-        company_domain="acme.com",
-    )
+    resp = register(client, **{**HR_SIGNUP, "email": "hr@evil.com"})
     assert resp.status_code == 422
     assert "company_domain" in resp.get_json()["error"]["details"]
 
 
 def test_register_hr_is_pending_and_linked_to_company(client):
-    resp = register(
-        client,
-        role="hr",
-        email="hr@acme.com",
-        company_legal_name="Acme Inc",
-        company_domain="acme.com",
-    )
+    resp = register(client, **HR_SIGNUP)
     assert resp.status_code == 201, resp.get_json()
     user = resp.get_json()["data"]["user"]
     assert user["role"] == "hr"
@@ -212,7 +206,7 @@ def test_me_rejects_garbage_token(client):
     assert resp.status_code == 401
 
 
-def test_me_update_profile(client):
+def test_me_update_changes_display_name_and_phone(client):
     token = register(client).get_json()["data"]["access_token"]
     resp = client.patch(
         "/api/v1/me",
@@ -234,7 +228,7 @@ def test_me_update_cannot_escalate_privileges(client):
     )
     assert resp.status_code == 422
     assert resp.get_json()["error"]["code"] == "validation_error"
-    user = db.session.execute(db.select(User).where(User.email == CAND)).scalar_one()
+    user = user_by_email(CAND)
     assert user.role == "candidate"
 
 
@@ -250,21 +244,15 @@ def test_candidate_forbidden_from_admin_route(client):
 
 def test_admin_can_access_admin_route(client):
     provision_admin()
-    token = login(client, email="admin@offertrust.local", password=ADMIN_PW)
-    token = token.get_json()["data"]["access_token"]
+    logged_in = login(client, email="admin@offertrust.local", password=ADMIN_PW)
+    token = logged_in.get_json()["data"]["access_token"]
     resp = client.get("/api/v1/_test/admin-only", headers=bearer(token))
     assert resp.status_code == 200
     assert resp.get_json()["data"] == "admin-ok"
 
 
 def test_pending_hr_blocked_from_active_routes(client):
-    resp = register(
-        client,
-        role="hr",
-        email="hr@acme.com",
-        company_legal_name="Acme Inc",
-        company_domain="acme.com",
-    )
+    resp = register(client, **HR_SIGNUP)
     token = resp.get_json()["data"]["access_token"]
     blocked = client.get("/api/v1/_test/active-only", headers=bearer(token))
     assert blocked.status_code == 403
@@ -327,7 +315,7 @@ def test_logout_revokes_refresh_token(client):
     register(client)
     refresh = refresh_cookie(client).value
     assert client.post("/api/v1/auth/logout").status_code == 204
-    assert client.get_cookie("refresh_token", path=REFRESH_PATH) is None
+    assert refresh_cookie(client) is None
     # The replayed refresh cookie must not work any more.
     client.set_cookie("refresh_token", refresh, domain="localhost", path=REFRESH_PATH)
     assert client.post("/api/v1/auth/refresh").status_code == 401
@@ -336,7 +324,7 @@ def test_logout_revokes_refresh_token(client):
 # --------------------------------------------------------------------------- #
 # Health
 # --------------------------------------------------------------------------- #
-def test_health(client):
+def test_health_endpoint_reports_ok(client):
     resp = client.get("/api/v1/health")
     assert resp.status_code == 200
     assert resp.get_json()["data"]["status"] == "ok"

@@ -4,10 +4,10 @@ import AuthLayout from './layouts/AuthLayout';
 import MainLayout from './layouts/MainLayout';
 import { ProtectedRoute, GuestRoute } from './components/ProtectedRoute';
 import { useAuth } from './context/AuthContext';
-import { CandidateProvider } from './context/CandidateContext';
-import { HRProvider } from './context/HRContext';
-import { CompanyProvider } from './context/CompanyContext';
-import { AdminProvider } from './context/AdminContext';
+import { CandidateProvider } from './context/CandidateProvider';
+import { HRProvider } from './context/HRProvider';
+import { CompanyProvider } from './context/CompanyProvider';
+import { AdminProvider } from './context/AdminProvider';
 import { getRoleHomePath, ROLES } from './utils/roles';
 import Landing from './pages/Landing';
 import Login from './pages/Login';
@@ -43,11 +43,21 @@ import BlacklistManagement from './pages/admin/BlacklistManagement';
 import AuditLogs from './pages/admin/AuditLogs';
 import AdminSettings from './pages/admin/AdminSettings';
 
+/**
+ * Sends a signed-in user from the generic `/dashboard` URL to their role's home.
+ * @returns {import('react').JSX.Element} Redirect to the role-specific dashboard.
+ */
 function RoleRedirect() {
   const { user } = useAuth();
   return <Navigate to={getRoleHomePath(user?.role)} replace />;
 }
 
+/**
+ * Application route table: public pages, guest-only auth pages, and one
+ * role-guarded portal per role, each wrapped in its own data provider.
+ * Unknown paths inside a portal fall back to that portal's dashboard.
+ * @returns {import('react').JSX.Element} The route tree.
+ */
 export default function AppRouter() {
   return (
     <Routes>

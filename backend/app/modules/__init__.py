@@ -1,3 +1,5 @@
+"""Feature modules of the OfferTrust API and their blueprint registration."""
+
 from flask import Flask
 
 from app.health import bp as health_bp
@@ -18,6 +20,7 @@ from app.services.scam_alert.routes import bp as scam_alert_bp
 
 
 def register_blueprints(app: Flask) -> None:
+    """Mount every feature blueprint on ``app`` under its public URL prefix."""
     app.register_blueprint(health_bp, url_prefix="/api/v1")
     app.register_blueprint(auth_bp, url_prefix="/api/v1/auth")
     app.register_blueprint(me_bp, url_prefix="/api/v1/me")

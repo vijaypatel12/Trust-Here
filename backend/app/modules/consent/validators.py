@@ -6,12 +6,14 @@ widen a grant by smuggling extra keys into the body.
 """
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from flask import request
 
 from app.errors import APIError
 from app.models.consent import CONSENT_FIELDS, CONSENT_PURPOSES
+from app.modules._validation import invalid, reject_unknown
 
 GRANT_FIELDS = frozenset(
     {
@@ -34,17 +36,8 @@ MAX_CONSENT_DAYS = 365
 NOTE_MAX_LENGTH = 1000
 
 
-def json_body() -> dict:
-    if not request.is_json:
-        raise APIError("bad_request", "Request body must be JSON.", 400)
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        raise APIError("bad_request", "Request body must be a JSON object.", 400)
-    return data
-
-
-def optional_json_body() -> dict:
-    """For routes (revoke) whose body may be empty."""
+def optional_json_body() -> dict[str, Any]:
+    """Return the JSON object body, or ``{}`` for routes (revoke) whose body may be empty."""
     if not request.data:
         return {}
     if not request.is_json:
@@ -57,90 +50,80 @@ def optional_json_body() -> dict:
     return data
 
 
-def _invalid(field: str, message: str) -> APIError:
-    return APIError("validation_error", message, 422, {field: message})
-
-
-def _reject_unknown(payload: dict, allowed: frozenset[str]) -> None:
-    unknown = set(payload) - allowed
-    if unknown:
-        raise APIError(
-            "validation_error",
-            "Unsupported fields in request.",
-            422,
-            {field: "not accepted" for field in sorted(unknown)},
-        )
-
-
-def _uuid(value, field: str, *, required: bool) -> uuid.UUID | None:
+def _uuid(value: object, field: str, *, required: bool) -> uuid.UUID | None:
+    """Parse a UUID field; a missing optional value yields ``None``."""
     if value is None or value == "":
         if required:
-            raise _invalid(field, f"{field} is required.")
+            raise invalid(field, f"{field} is required.")
         return None
     if not isinstance(value, str):
-        raise _invalid(field, f"{field} must be a UUID string.")
+        raise invalid(field, f"{field} must be a UUID string.")
     try:
         return uuid.UUID(value.strip())
     except (ValueError, AttributeError):
-        raise _invalid(field, f"{field} must be a UUID.") from None
+        raise invalid(field, f"{field} must be a UUID.") from None
 
 
-def _purpose(value) -> str:
+def _purpose(value: object) -> str:
+    """Return the consent purpose, requiring one of ``CONSENT_PURPOSES``."""
     if not isinstance(value, str) or value.strip() not in CONSENT_PURPOSES:
-        raise _invalid(
+        raise invalid(
             "purpose", "purpose must be one of: " + ", ".join(CONSENT_PURPOSES) + "."
         )
     return value.strip()
 
 
-def _field_scope(value) -> list[str]:
+def _field_scope(value: object) -> list[str]:
+    """Return the requested compensation fields, de-duplicated in request order."""
     if not isinstance(value, list) or not value:
-        raise _invalid("field_scope", "field_scope must be a non-empty array.")
+        raise invalid("field_scope", "field_scope must be a non-empty array.")
     scope: list[str] = []
     for item in value:
         if not isinstance(item, str) or item not in CONSENT_FIELDS:
-            raise _invalid("field_scope", f"Unsupported field in field_scope: {item!r}.")
+            raise invalid("field_scope", f"Unsupported field in field_scope: {item!r}.")
         if item not in scope:
             scope.append(item)
     return scope
 
 
-def _expiry(value) -> datetime:
+def _expiry(value: object) -> datetime:
+    """Parse ``expires_at`` (naive values are UTC): future, within ``MAX_CONSENT_DAYS``."""
     if not isinstance(value, str):
-        raise _invalid("expires_at", "expires_at is required (ISO 8601 timestamp).")
+        raise invalid("expires_at", "expires_at is required (ISO 8601 timestamp).")
     raw = value.strip().replace("Z", "+00:00")
     try:
         moment = datetime.fromisoformat(raw)
     except ValueError:
-        raise _invalid("expires_at", "expires_at must be an ISO 8601 timestamp.") from None
+        raise invalid("expires_at", "expires_at must be an ISO 8601 timestamp.") from None
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    now = datetime.now(timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
+    now = datetime.now(UTC)
     if moment <= now:
-        raise _invalid("expires_at", "expires_at must be in the future.")
+        raise invalid("expires_at", "expires_at must be in the future.")
     if moment > now + timedelta(days=MAX_CONSENT_DAYS):
-        raise _invalid(
+        raise invalid(
             "expires_at", f"expires_at must be within {MAX_CONSENT_DAYS} days."
         )
     return moment
 
 
-def _note(value) -> str | None:
+def _note(value: object) -> str | None:
+    """Return an optional note stripped, or ``None`` when absent or blank."""
     if value is None:
         return None
     if not isinstance(value, str):
-        raise _invalid("note", "Note must be a string.")
+        raise invalid("note", "Note must be a string.")
     cleaned = value.strip()
     if not cleaned:
         return None
     if len(cleaned) > NOTE_MAX_LENGTH:
-        raise _invalid("note", f"Note must be at most {NOTE_MAX_LENGTH} characters.")
+        raise invalid("note", f"Note must be at most {NOTE_MAX_LENGTH} characters.")
     return cleaned
 
 
-def validate_grant(payload: dict) -> dict:
-    """A candidate granting access directly."""
-    _reject_unknown(payload, GRANT_FIELDS)
+def validate_grant(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate a candidate's direct grant of access to a company."""
+    reject_unknown(payload, GRANT_FIELDS)
     return {
         "grantee_company_id": _uuid(
             payload.get("grantee_company_id"), "grantee_company_id", required=True
@@ -155,9 +138,9 @@ def validate_grant(payload: dict) -> dict:
     }
 
 
-def validate_request(payload: dict) -> dict:
-    """An HR / company admin requesting access for their organisation."""
-    _reject_unknown(payload, REQUEST_FIELDS)
+def validate_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate an HR / company admin's request for access on behalf of their company."""
+    reject_unknown(payload, REQUEST_FIELDS)
     return {
         "candidate_user_id": _uuid(
             payload.get("candidate_user_id"), "candidate_user_id", required=True
@@ -169,14 +152,16 @@ def validate_request(payload: dict) -> dict:
     }
 
 
-def validate_decision(payload: dict) -> dict:
-    _reject_unknown(payload, DECISION_FIELDS)
+def validate_decision(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate a candidate's ``grant`` / ``deny`` decision and its optional note."""
+    reject_unknown(payload, DECISION_FIELDS)
     decision = payload.get("decision")
     if not isinstance(decision, str) or decision.strip() not in DECISION_VALUES:
-        raise _invalid("decision", "decision must be one of: grant, deny.")
+        raise invalid("decision", "decision must be one of: grant, deny.")
     return {"decision": decision.strip(), "note": _note(payload.get("note"))}
 
 
-def validate_revocation(payload: dict) -> dict:
-    _reject_unknown(payload, REVOKE_FIELDS)
+def validate_revocation(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate the optional note sent with a revocation."""
+    reject_unknown(payload, REVOKE_FIELDS)
     return {"note": _note(payload.get("note"))}

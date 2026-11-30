@@ -1,4 +1,10 @@
-"""End-to-end tests for Fraud Reporting, Admin Investigation, Blacklist & Appeals."""
+"""End-to-end tests for Fraud Reporting, Admin Investigation, Blacklist & Appeals.
+
+Follows a report through its whole life: submission and evidence upload, the
+administrator's investigation (whose private findings the reporter never sees),
+an evidence-backed blacklist entry, and the appeal that can lift it. The hard
+rule proven throughout is that an allegation alone never blacklists anyone.
+"""
 
 from __future__ import annotations
 
@@ -10,102 +16,51 @@ from pathlib import Path
 from app.extensions import db
 from app.models.audit import AuditLog, Notification
 from app.models.fraud import (
-    BlacklistAppeal,
     BlacklistRecord,
     Evidence,
     FraudInvestigationEvent,
-    FraudReport,
 )
-from app.models.identity import Company, User
+from app.models.identity import Company
 from app.models.offers import Offer
 from app.models.tokens import RefreshToken
+from tests.helpers import (
+    PASSWORD,
+    PDF_BYTES,
+    activate_member,
+    bearer,
+    register_admin,
+    register_member,
+    register_user,
+    upload_offer_ok,
+    user_by_email,
+)
 
 CAND = "candidate@example.com"
 OTHER = "other@example.com"
-HR = "hr@acme.com"
 COMPANY_ADMIN = "cadmin@acme.com"
 ADMIN = "admin@example.com"
-PW = "StrongPassw0rd!"
 
-PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
-JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 64
 
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def bearer(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
 def register_candidate(client, email: str = CAND) -> str:
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": "candidate",
-            "display_name": "Candidate User",
-        },
+    """Register a candidate named like the uploaded offers; return their token."""
+    data = register_user(client, email=email, role="candidate", display_name="Candidate User")
+    return data["access_token"]
+
+
+def upload_offer(client, token: str) -> dict:
+    """Upload the candidate's own offer (no issue date) and return its data."""
+    return upload_offer_ok(
+        client,
+        token,
+        role_title="Software Engineer",
+        candidate="Candidate User",
+        issued_on=None,
     )
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def register_member(
-    client,
-    email: str = COMPANY_ADMIN,
-    role: str = "company_admin",
-    company: tuple[str, str] = ("Acme Corporation", "acme.com"),
-) -> str:
-    legal_name, domain = company
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": role,
-            "display_name": "Company Rep",
-            "company_legal_name": legal_name,
-            "company_domain": domain,
-        },
-    )
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def activate_member(email: str) -> Company:
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.status = "active"
-    user.hr_profile.status = "active"
-    user.hr_profile.company.status = "approved"
-    db.session.commit()
-    return user.hr_profile.company
-
-
-def create_admin(client, email: str = ADMIN) -> str:
-    token = register_candidate(client, email)
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.role = "administrator"
-    db.session.commit()
-    return token
-
-
-def upload_offer(client, token: str, content: bytes = PDF_BYTES, company: str = "Acme Corporation") -> dict:
-    resp = client.post(
-        "/api/v1/offers",
-        data={
-            "file": (io.BytesIO(content), "offer.pdf", "application/pdf"),
-            "role_title": "Software Engineer",
-            "declared_company_name": company,
-            "declared_candidate_name": "Candidate User",
-        },
-        headers=bearer(token),
-        content_type="multipart/form-data",
-    )
-    assert resp.status_code == 202, resp.get_json()
-    return resp.get_json()["data"]
 
 
 def file_report(
@@ -150,6 +105,38 @@ def attach_evidence(
     )
 
 
+def investigate(client, admin: str, report_id: str, finding: str):
+    """Move a report to ``under_review`` with a private admin finding."""
+    return client.post(
+        f"/api/v1/admin/fraud-reports/{report_id}/investigate",
+        headers=bearer(admin),
+        json={"finding": finding},
+    )
+
+
+def decide_report(client, admin: str, report_id: str, **body):
+    """Record the admin decision on a report; ``body`` is the JSON payload."""
+    return client.post(
+        f"/api/v1/admin/fraud-reports/{report_id}/decision",
+        headers=bearer(admin),
+        json=body,
+    )
+
+
+def blacklist(client, token: str, **body):
+    """Ask for a blacklist entry; ``body`` is the JSON payload."""
+    return client.post("/api/v1/blacklist", headers=bearer(token), json=body)
+
+
+def decide_appeal(client, token: str, appeal_id: str, decision: str, decision_note: str):
+    """Record the decision on a blacklist appeal."""
+    return client.post(
+        f"/api/v1/blacklist/appeals/{appeal_id}/decision",
+        headers=bearer(token),
+        json={"decision": decision, "decision_note": decision_note},
+    )
+
+
 def build_substantiated_report_with_evidence(
     client,
     *,
@@ -160,7 +147,7 @@ def build_substantiated_report_with_evidence(
     admin_token: str | None = None,
 ):
     cand = cand_token or register_candidate(client, f"cand-{uuid.uuid4().hex[:8]}@example.com")
-    admin = admin_token or create_admin(client, f"admin-{uuid.uuid4().hex[:8]}@example.com")
+    admin = admin_token or register_admin(client, f"admin-{uuid.uuid4().hex[:8]}@example.com")
     if target_id is None and target_type == "document_hash":
         target_id = hashlib.sha256(PDF_BYTES).hexdigest()
 
@@ -172,21 +159,18 @@ def build_substantiated_report_with_evidence(
         ev = attach_evidence(client, cand, report_id)
         assert ev.status_code == 201, ev.get_json()
 
-    inv = client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/investigate",
-        headers=bearer(admin),
-        json={"finding": "Private finding: confirmed hash mismatch against registry."},
+    inv = investigate(
+        client, admin, report_id, "Private finding: confirmed hash mismatch against registry."
     )
     assert inv.status_code == 200, inv.get_json()
 
-    dec = client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/decision",
-        headers=bearer(admin),
-        json={
-            "decision": "substantiated",
-            "finding": "Document hash matches known spoofed letter pattern verified with HR.",
-            "reason_code": "forged_document",
-        },
+    dec = decide_report(
+        client,
+        admin,
+        report_id,
+        decision="substantiated",
+        finding="Document hash matches known spoofed letter pattern verified with HR.",
+        reason_code="forged_document",
     )
     assert dec.status_code == 200, dec.get_json()
     return {"cand": cand, "admin": admin, "report_id": report_id, "target_id": target_id}
@@ -197,7 +181,7 @@ def build_substantiated_report_with_evidence(
 # --------------------------------------------------------------------------- #
 def test_report_submission_does_not_auto_blacklist_and_notifies_admin(client):
     cand = register_candidate(client, CAND)
-    admin = create_admin(client, ADMIN)
+    register_admin(client, ADMIN)  # must exist to receive the notification
     offer = upload_offer(client, cand)
 
     resp = file_report(client, cand, target_type="offer", target_id=offer["id"])
@@ -210,7 +194,7 @@ def test_report_submission_does_not_auto_blacklist_and_notifies_admin(client):
     assert db.session.execute(db.select(BlacklistRecord)).scalars().all() == []
 
     # Admin receives notification & audit trail records submission.
-    admin_user = db.session.execute(db.select(User).where(User.email == ADMIN)).scalar_one()
+    admin_user = user_by_email(ADMIN)
     notif = db.session.execute(
         db.select(Notification).where(
             Notification.user_id == admin_user.id,
@@ -266,8 +250,10 @@ def test_evidence_upload_validates_magic_bytes_stores_privately_and_audits(clien
     )
     assert bad_ext.status_code == 415
 
-    # Valid PNG & PDF & JPEG uploads succeed
-    up = attach_evidence(client, cand, report_id, content=PNG_BYTES, filename="proof.png", content_type="image/png")
+    # A genuine PNG upload succeeds
+    up = attach_evidence(
+        client, cand, report_id, content=PNG_BYTES, filename="proof.png", content_type="image/png"
+    )
     assert up.status_code == 201, up.get_json()
     ev_data = up.get_json()["data"]
     assert ev_data["sha256"] == hashlib.sha256(PNG_BYTES).hexdigest()
@@ -303,7 +289,7 @@ def test_evidence_upload_validates_magic_bytes_stores_privately_and_audits(clien
 def test_reporter_tracks_coarse_status_without_seeing_private_findings(client):
     cand = register_candidate(client, CAND)
     stranger = register_candidate(client, OTHER)
-    admin = create_admin(client, ADMIN)
+    admin = register_admin(client, ADMIN)
 
     rep = file_report(
         client,
@@ -314,14 +300,13 @@ def test_reporter_tracks_coarse_status_without_seeing_private_findings(client):
     report_id = rep.get_json()["data"]["id"]
 
     # Stranger gets 404 on report read & 403 on admin dashboard
-    assert client.get(f"/api/v1/fraud-reports/{report_id}", headers=bearer(stranger)).status_code == 404
+    hidden = client.get(f"/api/v1/fraud-reports/{report_id}", headers=bearer(stranger))
+    assert hidden.status_code == 404
     assert client.get("/api/v1/admin/fraud-reports", headers=bearer(cand)).status_code == 403
 
     # Admin moves to under_review with sensitive internal findings
-    inv = client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/investigate",
-        headers=bearer(admin),
-        json={"finding": "SECRET_ADMIN_NOTE: Correlated with internal HR IP logs."},
+    inv = investigate(
+        client, admin, report_id, "SECRET_ADMIN_NOTE: Correlated with internal HR IP logs."
     )
     assert inv.status_code == 200
     admin_view = inv.get_json()["data"]
@@ -338,13 +323,12 @@ def test_reporter_tracks_coarse_status_without_seeing_private_findings(client):
     assert "SECRET_ADMIN_NOTE" not in str(reporter_view)
 
     # Admin decision transitions to dismissed (rejects allegation)
-    dec = client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/decision",
-        headers=bearer(admin),
-        json={
-            "decision": "dismissed",
-            "finding": "INTERNAL_DISMISS_REASON: Letter was issued by verified subsidiary.",
-        },
+    dec = decide_report(
+        client,
+        admin,
+        report_id,
+        decision="dismissed",
+        finding="INTERNAL_DISMISS_REASON: Letter was issued by verified subsidiary.",
     )
     assert dec.status_code == 200
 
@@ -357,7 +341,7 @@ def test_reporter_tracks_coarse_status_without_seeing_private_findings(client):
 
 def test_admin_cannot_substantiate_directly_without_investigation(client):
     cand = register_candidate(client, CAND)
-    admin = create_admin(client, ADMIN)
+    admin = register_admin(client, ADMIN)
     rep = file_report(
         client,
         cand,
@@ -366,10 +350,12 @@ def test_admin_cannot_substantiate_directly_without_investigation(client):
     )
     report_id = rep.get_json()["data"]["id"]
 
-    bad = client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/decision",
-        headers=bearer(admin),
-        json={"decision": "substantiated", "finding": "Skipping review straight to confirm."},
+    bad = decide_report(
+        client,
+        admin,
+        report_id,
+        decision="substantiated",
+        finding="Skipping review straight to confirm.",
     )
     assert bad.status_code == 409
 
@@ -379,22 +365,20 @@ def test_admin_cannot_substantiate_directly_without_investigation(client):
 # --------------------------------------------------------------------------- #
 def test_blacklist_requires_substantiated_report_and_evidence(client):
     cand = register_candidate(client, CAND)
-    admin = create_admin(client, ADMIN)
+    admin = register_admin(client, ADMIN)
     digest = hashlib.sha256(PDF_BYTES).hexdigest()
 
     # 1. Submitted (not substantiated) -> 409
     rep = file_report(client, cand, target_type="document_hash", target_id=digest)
     report_id = rep.get_json()["data"]["id"]
-    attempt1 = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": report_id,
-            "subject_type": "document_hash",
-            "subject_ref": digest,
-            "reason_code": "forged_document",
-            "finding": "Trying to blacklist directly from allegation.",
-        },
+    attempt1 = blacklist(
+        client,
+        admin,
+        fraud_report_id=report_id,
+        subject_type="document_hash",
+        subject_ref=digest,
+        reason_code="forged_document",
+        finding="Trying to blacklist directly from allegation.",
     )
     assert attempt1.status_code == 409
     assert attempt1.get_json()["error"]["code"] == "report_not_substantiated"
@@ -408,16 +392,14 @@ def test_blacklist_requires_substantiated_report_and_evidence(client):
         cand_token=cand,
         admin_token=admin,
     )
-    attempt2 = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": sub_no_ev["report_id"],
-            "subject_type": "document_hash",
-            "subject_ref": sub_no_ev["target_id"],
-            "reason_code": "forged_document",
-            "finding": "Substantiated without documented evidence upload.",
-        },
+    attempt2 = blacklist(
+        client,
+        admin,
+        fraud_report_id=sub_no_ev["report_id"],
+        subject_type="document_hash",
+        subject_ref=sub_no_ev["target_id"],
+        reason_code="forged_document",
+        finding="Substantiated without documented evidence upload.",
     )
     assert attempt2.status_code == 409
     assert attempt2.get_json()["error"]["code"] == "evidence_required"
@@ -434,45 +416,39 @@ def test_blacklist_requires_substantiated_report_and_evidence(client):
     assert db.session.execute(db.select(BlacklistRecord)).scalars().all() == []
 
     # Non-admin blocked from creating blacklist
-    non_admin = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(cand),
-        json={
-            "fraud_report_id": sub_ok["report_id"],
-            "subject_type": "document_hash",
-            "subject_ref": sub_ok["target_id"],
-            "reason_code": "forged_document",
-            "finding": "Unauthorized candidate call.",
-        },
+    non_admin = blacklist(
+        client,
+        cand,
+        fraud_report_id=sub_ok["report_id"],
+        subject_type="document_hash",
+        subject_ref=sub_ok["target_id"],
+        reason_code="forged_document",
+        finding="Unauthorized candidate call.",
     )
     assert non_admin.status_code == 403
 
     # Mismatched subject rejected
-    mismatch = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": sub_ok["report_id"],
-            "subject_type": "document_hash",
-            "subject_ref": hashlib.sha256(b"unrelated-hash").hexdigest(),
-            "reason_code": "forged_document",
-            "finding": "Subject does not match report target.",
-        },
+    mismatch = blacklist(
+        client,
+        admin,
+        fraud_report_id=sub_ok["report_id"],
+        subject_type="document_hash",
+        subject_ref=hashlib.sha256(b"unrelated-hash").hexdigest(),
+        reason_code="forged_document",
+        finding="Subject does not match report target.",
     )
     assert mismatch.status_code == 422
     assert mismatch.get_json()["error"]["code"] == "subject_mismatch"
 
     # Valid evidence-backed blacklist succeeds
-    created = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": sub_ok["report_id"],
-            "subject_type": "document_hash",
-            "subject_ref": sub_ok["target_id"],
-            "reason_code": "forged_document",
-            "finding": "Verified counterfeit offer hash backed by attached evidence.",
-        },
+    created = blacklist(
+        client,
+        admin,
+        fraud_report_id=sub_ok["report_id"],
+        subject_type="document_hash",
+        subject_ref=sub_ok["target_id"],
+        reason_code="forged_document",
+        finding="Verified counterfeit offer hash backed by attached evidence.",
     )
     assert created.status_code == 201, created.get_json()
     entry = created.get_json()["data"]
@@ -498,34 +474,36 @@ def test_email_domain_blacklist_blocks_public_mailboxes_and_requires_ack(client)
     scam_email = "cadmin@scamcorp.test"
     cadmin = register_member(client, scam_email, "company_admin", ("Scam Co", "scamcorp.test"))
     company = activate_member(scam_email)
-    admin = create_admin(client, ADMIN)
+    admin = register_admin(client, ADMIN)
 
-    rep = file_report(client, cadmin, target_type="company", target_id=str(company.id), category="impersonated_company")
+    rep = file_report(
+        client,
+        cadmin,
+        target_type="company",
+        target_id=str(company.id),
+        category="impersonated_company",
+    )
     report_id = rep.get_json()["data"]["id"]
     attach_evidence(client, cadmin, report_id)
-    client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/investigate",
-        headers=bearer(admin),
-        json={"finding": "Investigating company domain impersonation claim."},
-    )
-    client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/decision",
-        headers=bearer(admin),
-        json={"decision": "substantiated", "finding": "Substantiated impersonation domain evidence."},
+    investigate(client, admin, report_id, "Investigating company domain impersonation claim.")
+    decide_report(
+        client,
+        admin,
+        report_id,
+        decision="substantiated",
+        finding="Substantiated impersonation domain evidence.",
     )
 
     # Missing domain_scope_ack rejected
-    no_ack = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": report_id,
-            "subject_type": "email_domain",
-            "subject_ref": "scamcorp.test",
-            "reason_code": "impersonated_company",
-            "finding": "Confirmed fraudulent domain use across submitted evidence.",
-            "domain_scope_ack": False,
-        },
+    no_ack = blacklist(
+        client,
+        admin,
+        fraud_report_id=report_id,
+        subject_type="email_domain",
+        subject_ref="scamcorp.test",
+        reason_code="impersonated_company",
+        finding="Confirmed fraudulent domain use across submitted evidence.",
+        domain_scope_ack=False,
     )
     assert no_ack.status_code == 422
     assert no_ack.get_json()["error"]["code"] == "domain_ack_required"
@@ -540,17 +518,15 @@ def test_email_domain_blacklist_blocks_public_mailboxes_and_requires_ack(client)
     )
     company.email_domain = "gmail.com"
     db.session.commit()
-    pub_err = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": gmail_report["report_id"],
-            "subject_type": "email_domain",
-            "subject_ref": "gmail.com",
-            "reason_code": "impersonated_company",
-            "finding": "Attempted public domain blacklist must fail safely.",
-            "domain_scope_ack": True,
-        },
+    pub_err = blacklist(
+        client,
+        admin,
+        fraud_report_id=gmail_report["report_id"],
+        subject_type="email_domain",
+        subject_ref="gmail.com",
+        reason_code="impersonated_company",
+        finding="Attempted public domain blacklist must fail safely.",
+        domain_scope_ack=True,
     )
     assert pub_err.status_code == 422
     assert pub_err.get_json()["error"]["code"] == "public_mailbox_domain"
@@ -564,7 +540,7 @@ def test_company_blacklist_suspends_company_and_accepted_appeal_restores(client)
     company = activate_member(COMPANY_ADMIN)
     reporter = register_candidate(client, CAND)
     stranger = register_candidate(client, OTHER)
-    admin = create_admin(client, ADMIN)
+    admin = register_admin(client, ADMIN)
 
     rep = file_report(
         client,
@@ -575,27 +551,23 @@ def test_company_blacklist_suspends_company_and_accepted_appeal_restores(client)
     )
     report_id = rep.get_json()["data"]["id"]
     attach_evidence(client, reporter, report_id)
-    client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/investigate",
-        headers=bearer(admin),
-        json={"finding": "Reviewing impersonation claim against company."},
-    )
-    client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/decision",
-        headers=bearer(admin),
-        json={"decision": "substantiated", "finding": "Temporary suspension pending domain ownership check."},
+    investigate(client, admin, report_id, "Reviewing impersonation claim against company.")
+    decide_report(
+        client,
+        admin,
+        report_id,
+        decision="substantiated",
+        finding="Temporary suspension pending domain ownership check.",
     )
 
-    bl = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": report_id,
-            "subject_type": "company",
-            "subject_ref": str(company.id),
-            "reason_code": "impersonated_company",
-            "finding": "Organization suspended pending identity review.",
-        },
+    bl = blacklist(
+        client,
+        admin,
+        fraud_report_id=report_id,
+        subject_type="company",
+        subject_ref=str(company.id),
+        reason_code="impersonated_company",
+        finding="Organization suspended pending identity review.",
     )
     assert bl.status_code == 201
     entry_id = bl.get_json()["data"]["id"]
@@ -625,23 +597,16 @@ def test_company_blacklist_suspends_company_and_accepted_appeal_restores(client)
     appeal_id = appeal_resp.get_json()["data"]["id"]
 
     # Non-admin cannot decide appeal
-    assert (
-        client.post(
-            f"/api/v1/blacklist/appeals/{appeal_id}/decision",
-            headers=bearer(cadmin),
-            json={"decision": "accepted", "decision_note": "self-accept"},
-        ).status_code
-        == 403
-    )
+    self_accept = decide_appeal(client, cadmin, appeal_id, "accepted", "self-accept")
+    assert self_accept.status_code == 403
 
     # Admin accepts appeal -> atomically lifts blacklist AND restores company status
-    decided = client.post(
-        f"/api/v1/blacklist/appeals/{appeal_id}/decision",
-        headers=bearer(admin),
-        json={
-            "decision": "accepted",
-            "decision_note": "Corporate registrar documents verified; lifting blacklist.",
-        },
+    decided = decide_appeal(
+        client,
+        admin,
+        appeal_id,
+        "accepted",
+        "Corporate registrar documents verified; lifting blacklist.",
     )
     assert decided.status_code == 200, decided.get_json()
     assert decided.get_json()["data"]["status"] == "accepted"
@@ -654,11 +619,9 @@ def test_company_blacklist_suspends_company_and_accepted_appeal_restores(client)
 
 def test_user_blacklist_suspends_account_revokes_tokens_and_allows_suspended_appeal(client):
     bad_user_tok = register_candidate(client, "badactor@example.com")
-    bad_user = db.session.execute(
-        db.select(User).where(User.email == "badactor@example.com")
-    ).scalar_one()
+    bad_user = user_by_email("badactor@example.com")
     reporter = register_candidate(client, CAND)
-    admin = create_admin(client, ADMIN)
+    admin = register_admin(client, ADMIN)
 
     rep = file_report(
         client,
@@ -669,27 +632,23 @@ def test_user_blacklist_suspends_account_revokes_tokens_and_allows_suspended_app
     )
     report_id = rep.get_json()["data"]["id"]
     attach_evidence(client, reporter, report_id)
-    client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/investigate",
-        headers=bearer(admin),
-        json={"finding": "Confirmed repeated forged submissions."},
-    )
-    client.post(
-        f"/api/v1/admin/fraud-reports/{report_id}/decision",
-        headers=bearer(admin),
-        json={"decision": "substantiated", "finding": "Substantiated repeated duplicate abuse."},
+    investigate(client, admin, report_id, "Confirmed repeated forged submissions.")
+    decide_report(
+        client,
+        admin,
+        report_id,
+        decision="substantiated",
+        finding="Substantiated repeated duplicate abuse.",
     )
 
-    bl = client.post(
-        "/api/v1/blacklist",
-        headers=bearer(admin),
-        json={
-            "fraud_report_id": report_id,
-            "subject_type": "user_account",
-            "subject_ref": str(bad_user.id),
-            "reason_code": "duplicate_abuse",
-            "finding": "Account suspended after substantiated evidence review.",
-        },
+    bl = blacklist(
+        client,
+        admin,
+        fraud_report_id=report_id,
+        subject_type="user_account",
+        subject_ref=str(bad_user.id),
+        reason_code="duplicate_abuse",
+        finding="Account suspended after substantiated evidence review.",
     )
     assert bl.status_code == 201
     entry_id = bl.get_json()["data"]["id"]
@@ -721,18 +680,18 @@ def test_user_blacklist_suspends_account_revokes_tokens_and_allows_suspended_app
         f"/api/v1/blacklist/{entry_id}/appeals/suspended",
         json={
             "email": "badactor@example.com",
-            "password": PW,
-            "statement": "My account was compromised; I have reset credentials and request reinstatement.",
+            "password": PASSWORD,
+            "statement": (
+                "My account was compromised; I have reset credentials and request reinstatement."
+            ),
         },
     )
     assert appeal.status_code == 201
     appeal_id = appeal.get_json()["data"]["id"]
 
     # Admin denies appeal -> blacklist remains active, user stays suspended
-    denied = client.post(
-        f"/api/v1/blacklist/appeals/{appeal_id}/decision",
-        headers=bearer(admin),
-        json={"decision": "denied", "decision_note": "Insufficient remediation evidence provided."},
+    denied = decide_appeal(
+        client, admin, appeal_id, "denied", "Insufficient remediation evidence provided."
     )
     assert denied.status_code == 200
     assert denied.get_json()["data"]["status"] == "denied"

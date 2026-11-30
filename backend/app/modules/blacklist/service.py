@@ -14,7 +14,7 @@ Enforces strict evidence-backed, admin-gated blacklisting:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
@@ -32,7 +32,8 @@ from app.models.fraud import (
 from app.models.identity import Company, User
 from app.models.offers import Offer
 from app.models.tokens import RefreshToken
-from app.modules.fraud.service import append_investigation_event
+from app.modules._time import iso, utc_now
+from app.modules.fraud.service import append_investigation_event, notify_active_admins
 from app.security.rbac import ADMIN_ROLE
 
 PUBLIC_MAILBOX_DOMAINS = frozenset(
@@ -55,12 +56,67 @@ PUBLIC_MAILBOX_DOMAINS = frozenset(
 )
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+def _require_entry(entry_id: uuid.UUID) -> BlacklistRecord:
+    """Return the blacklist record with ``entry_id`` or raise a 404."""
+    entry = db.session.get(BlacklistRecord, entry_id)
+    if entry is None:
+        raise APIError("not_found", "Blacklist record not found.", 404)
+    return entry
 
 
-def _iso(val: datetime | None) -> str | None:
-    return val.isoformat() if val is not None else None
+def _subject_matches_document_hash(
+    report: FraudReport, subject_type: str, subject_ref: str
+) -> bool:
+    """Return whether the subject is exactly the reported document hash."""
+    return subject_type == "document_hash" and subject_ref == report.target_id.lower()
+
+
+def _subject_matches_company(report: FraudReport, subject_type: str, subject_ref: str) -> bool:
+    """Return whether the subject is the reported company or its email domain."""
+    if subject_type == "company":
+        return subject_ref == report.target_id
+    if subject_type == "email_domain":
+        company = db.session.get(Company, uuid.UUID(report.target_id))
+        return company is not None and subject_ref == company.email_domain.lower()
+    return False
+
+
+def _subject_matches_user(report: FraudReport, subject_type: str, subject_ref: str) -> bool:
+    """Return whether the subject is the reported user's account."""
+    return subject_type == "user_account" and subject_ref == report.target_id
+
+
+def _subject_matches_offer(report: FraudReport, subject_type: str, subject_ref: str) -> bool:
+    """Return whether the subject is the reported offer's document or a linked party.
+
+    The linked parties are the offer's company, that company's email domain and
+    the candidate the offer belongs to.
+    """
+    offer = db.session.get(Offer, uuid.UUID(report.target_id))
+    if offer is None:
+        raise APIError("not_found", "Linked offer not found.", 404)
+    if subject_type == "document_hash":
+        return subject_ref == offer.sha256.lower()
+    if subject_type == "company":
+        return offer.company_id is not None and subject_ref == str(offer.company_id)
+    if subject_type == "user_account":
+        return (
+            offer.candidate_user_id is not None and subject_ref == str(offer.candidate_user_id)
+        )
+    if subject_type == "email_domain" and offer.company_id is not None:
+        company = db.session.get(Company, offer.company_id)
+        return company is not None and subject_ref == company.email_domain.lower()
+    return False
+
+
+# Per report target type: how to match a blacklist subject against it, and how
+# the mismatch error describes that target.
+_SUBJECT_MATCHERS = {
+    "document_hash": (_subject_matches_document_hash, "the reported document_hash"),
+    "company": (_subject_matches_company, "the reported company"),
+    "user": (_subject_matches_user, "the reported user"),
+    "offer": (_subject_matches_offer, "the reported offer or linked party"),
+}
 
 
 def _verify_subject_matches_report(
@@ -70,68 +126,14 @@ def _verify_subject_matches_report(
     subject_ref: str,
 ) -> None:
     """Guard against attaching unrelated targets to a substantiated report."""
-    if report.target_type == "document_hash":
-        if subject_type != "document_hash" or subject_ref != report.target_id.lower():
-            raise APIError(
-                "subject_mismatch",
-                "Blacklist subject does not match the reported document_hash.",
-                422,
-                {"subject_ref": "does not match report target"},
-            )
+    matcher = _SUBJECT_MATCHERS.get(report.target_type)
+    if matcher is None:
         return
-
-    if report.target_type == "company":
-        company = db.session.get(Company, uuid.UUID(report.target_id))
-        if subject_type == "company" and subject_ref == report.target_id:
-            return
-        if (
-            subject_type == "email_domain"
-            and company is not None
-            and subject_ref == company.email_domain.lower()
-        ):
-            return
+    matches, target_description = matcher
+    if not matches(report, subject_type, subject_ref):
         raise APIError(
             "subject_mismatch",
-            "Blacklist subject does not match the reported company.",
-            422,
-            {"subject_ref": "does not match report target"},
-        )
-
-    if report.target_type == "user":
-        if subject_type == "user_account" and subject_ref == report.target_id:
-            return
-        raise APIError(
-            "subject_mismatch",
-            "Blacklist subject does not match the reported user.",
-            422,
-            {"subject_ref": "does not match report target"},
-        )
-
-    if report.target_type == "offer":
-        offer = db.session.get(Offer, uuid.UUID(report.target_id))
-        if offer is None:
-            raise APIError("not_found", "Linked offer not found.", 404)
-        if subject_type == "document_hash" and subject_ref == offer.sha256.lower():
-            return
-        if (
-            subject_type == "company"
-            and offer.company_id is not None
-            and subject_ref == str(offer.company_id)
-        ):
-            return
-        if (
-            subject_type == "user_account"
-            and offer.candidate_user_id is not None
-            and subject_ref == str(offer.candidate_user_id)
-        ):
-            return
-        if subject_type == "email_domain" and offer.company_id is not None:
-            company = db.session.get(Company, offer.company_id)
-            if company is not None and subject_ref == company.email_domain.lower():
-                return
-        raise APIError(
-            "subject_mismatch",
-            "Blacklist subject does not match the reported offer or linked party.",
+            f"Blacklist subject does not match {target_description}.",
             422,
             {"subject_ref": "does not match report target"},
         )
@@ -143,6 +145,10 @@ def _apply_blacklist_enforcement(
     subject_ref: str,
     now: datetime,
 ) -> None:
+    """Suspend the blacklisted company, or the user account and its live sessions.
+
+    Document-hash and email-domain subjects have no entity status to change.
+    """
     if subject_type == "company":
         company = db.session.get(Company, uuid.UUID(subject_ref))
         if company is not None:
@@ -193,39 +199,35 @@ def _maybe_restore_entity_after_lift(
             user.status = "active"
 
 
-def create_blacklist_entry(
-    *,
-    admin: User,
-    fraud_report_id: uuid.UUID,
-    subject_type: str,
-    subject_ref: str,
-    reason_code: str,
-    finding: str,
-    domain_scope_ack: bool = False,
-) -> BlacklistRecord:
-    """Create a blacklist record only after evidence + substantiated admin review."""
-    if admin.role != ADMIN_ROLE:
-        record(
-            "blacklist.create",
-            "deny",
-            actor_user_id=admin.id,
-            resource_type="blacklist",
-            metadata={"reason": "not_administrator"},
-        )
-        raise APIError("forbidden", "Only administrators may manage the blacklist.", 403)
+def _deny_blacklist_create(
+    admin: User, metadata: dict[str, Any], *, report: FraudReport | None = None
+) -> None:
+    """Audit a refused attempt to create a blacklist entry."""
+    record(
+        "blacklist.create",
+        "deny",
+        actor_user_id=admin.id,
+        resource_type="blacklist" if report is None else "fraud_report",
+        resource_id=None if report is None else report.id,
+        metadata=metadata,
+    )
 
+
+def _require_blacklistable_report(admin: User, fraud_report_id: uuid.UUID) -> FraudReport:
+    """Return the fraud report if it can back a blacklist entry.
+
+    The report must be ``substantiated`` and carry at least one evidence
+    document; either shortfall is audited and raised as a 409.
+    """
     report = db.session.get(FraudReport, fraud_report_id)
     if report is None:
         raise APIError("not_found", "Fraud report not found.", 404)
 
     if report.status != "substantiated":
-        record(
-            "blacklist.create",
-            "deny",
-            actor_user_id=admin.id,
-            resource_type="fraud_report",
-            resource_id=report.id,
-            metadata={"reason": "report_not_substantiated", "status": report.status},
+        _deny_blacklist_create(
+            admin,
+            {"reason": "report_not_substantiated", "status": report.status},
+            report=report,
         )
         raise APIError(
             "report_not_substantiated",
@@ -242,35 +244,65 @@ def create_blacklist_entry(
         .all()
     )
     if evidence_count < 1:
-        record(
-            "blacklist.create",
-            "deny",
-            actor_user_id=admin.id,
-            resource_type="fraud_report",
-            resource_id=report.id,
-            metadata={"reason": "evidence_required"},
-        )
+        _deny_blacklist_create(admin, {"reason": "evidence_required"}, report=report)
         raise APIError(
             "evidence_required",
             "A blacklist record requires at least one supporting evidence document.",
             409,
         )
+    return report
+
+
+def _verify_domain_scope(subject_ref: str, *, domain_scope_ack: bool) -> None:
+    """Refuse shared mailbox domains and unacknowledged whole-domain blacklisting."""
+    if subject_ref in PUBLIC_MAILBOX_DOMAINS:
+        raise APIError(
+            "public_mailbox_domain",
+            f"Cannot blacklist shared public mailbox domain '{subject_ref}'.",
+            422,
+            {"subject_ref": "public mailbox domains are excluded"},
+        )
+    if not domain_scope_ack:
+        raise APIError(
+            "domain_ack_required",
+            "Blacklisting an entire email domain requires domain_scope_ack=true.",
+            422,
+            {"domain_scope_ack": "must be true for email_domain"},
+        )
+
+
+def _already_blacklisted() -> APIError:
+    """Build the 409 raised when the subject already has an active entry."""
+    return APIError(
+        "already_blacklisted",
+        "An active blacklist entry already exists for this subject.",
+        409,
+    )
+
+
+def create_blacklist_entry(  # noqa: PLR0913 - keyword-only; one argument per validated field
+    *,
+    admin: User,
+    fraud_report_id: uuid.UUID,
+    subject_type: str,
+    subject_ref: str,
+    reason_code: str,
+    finding: str,
+    domain_scope_ack: bool = False,
+) -> BlacklistRecord:
+    """Create a blacklist record only after evidence + substantiated admin review.
+
+    Creating the record also enforces it (suspending the company or user) and
+    appends a sensitive event to the backing report's investigation history.
+    """
+    if admin.role != ADMIN_ROLE:
+        _deny_blacklist_create(admin, {"reason": "not_administrator"})
+        raise APIError("forbidden", "Only administrators may manage the blacklist.", 403)
+
+    report = _require_blacklistable_report(admin, fraud_report_id)
 
     if subject_type == "email_domain":
-        if subject_ref in PUBLIC_MAILBOX_DOMAINS:
-            raise APIError(
-                "public_mailbox_domain",
-                f"Cannot blacklist shared public mailbox domain '{subject_ref}'.",
-                422,
-                {"subject_ref": "public mailbox domains are excluded"},
-            )
-        if not domain_scope_ack:
-            raise APIError(
-                "domain_ack_required",
-                "Blacklisting an entire email domain requires domain_scope_ack=true.",
-                422,
-                {"domain_scope_ack": "must be true for email_domain"},
-            )
+        _verify_domain_scope(subject_ref, domain_scope_ack=domain_scope_ack)
 
     _verify_subject_matches_report(
         report,
@@ -286,13 +318,9 @@ def create_blacklist_entry(
         )
     ).first()
     if existing is not None:
-        raise APIError(
-            "already_blacklisted",
-            "An active blacklist entry already exists for this subject.",
-            409,
-        )
+        raise _already_blacklisted()
 
-    now = _utc_now()
+    now = utc_now()
     entry = BlacklistRecord(
         fraud_report_id=report.id,
         subject_type=subject_type,
@@ -307,11 +335,7 @@ def create_blacklist_entry(
         db.session.flush()
     except IntegrityError:
         db.session.rollback()
-        raise APIError(
-            "already_blacklisted",
-            "An active blacklist entry already exists for this subject.",
-            409,
-        ) from None
+        raise _already_blacklisted() from None
 
     _apply_blacklist_enforcement(subject_type=subject_type, subject_ref=subject_ref, now=now)
 
@@ -356,9 +380,7 @@ def lift_blacklist_entry(
     if admin.role != ADMIN_ROLE:
         raise APIError("forbidden", "Only administrators may lift blacklist entries.", 403)
 
-    entry = db.session.get(BlacklistRecord, entry_id)
-    if entry is None:
-        raise APIError("not_found", "Blacklist record not found.", 404)
+    entry = _require_entry(entry_id)
 
     if entry.lifted_at is not None:
         raise APIError(
@@ -367,7 +389,7 @@ def lift_blacklist_entry(
             409,
         )
 
-    entry.lifted_at = _utc_now()
+    entry.lifted_at = utc_now()
     entry.lifted_by = admin.id
     entry.lift_reason = lift_reason
 
@@ -438,6 +460,11 @@ def _create_appeal_record(
     appellant: User,
     statement: str,
 ) -> BlacklistAppeal:
+    """Persist an appeal against an active entry, notify administrators and audit it.
+
+    Shared by both appeal entry points once the appellant has been identified
+    and confirmed to be an affected party.
+    """
     if entry.lifted_at is not None:
         raise APIError(
             "invalid_state",
@@ -477,22 +504,11 @@ def _create_appeal_record(
         metadata={"appeal_id": str(appeal.id), "blacklist_record_id": str(entry.id)},
     )
 
-    admin_ids = (
-        db.session.execute(
-            db.select(User.id).where(User.role == ADMIN_ROLE, User.status == "active")
-        )
-        .scalars()
-        .all()
+    notify_active_admins(
+        "blacklist.appeal_submitted",
+        "New Blacklist Appeal Filed",
+        f"Appeal {appeal.id} was filed for blacklist record {entry.id}.",
     )
-    for admin_id in admin_ids:
-        db.session.add(
-            Notification(
-                user_id=admin_id,
-                event_type="blacklist.appeal_submitted",
-                title="New Blacklist Appeal Filed",
-                body=f"Appeal {appeal.id} was filed for blacklist record {entry.id}.",
-            )
-        )
     db.session.commit()
 
     record(
@@ -512,9 +528,12 @@ def submit_appeal(
     appellant: User,
     statement: str,
 ) -> BlacklistAppeal:
-    entry = db.session.get(BlacklistRecord, entry_id)
-    if entry is None:
-        raise APIError("not_found", "Blacklist record not found.", 404)
+    """File an appeal on behalf of an authenticated affected party.
+
+    A caller the entry does not affect gets an audited 404, so blacklist ids
+    cannot be probed.
+    """
+    entry = _require_entry(entry_id)
 
     if not is_user_affected_by_blacklist(entry, appellant):
         record(
@@ -567,7 +586,7 @@ def decide_appeal(
     if appeal.status != "open":
         raise APIError("invalid_state", "This appeal has already been decided.", 409)
 
-    now = _utc_now()
+    now = utc_now()
     appeal.status = decision
     appeal.decided_by_id = admin.id
     appeal.decided_at = now
@@ -621,6 +640,7 @@ def decide_appeal(
 
 
 def serialize_appeal(appeal: BlacklistAppeal) -> dict[str, Any]:
+    """Return the JSON-ready representation of a blacklist appeal."""
     return {
         "id": str(appeal.id),
         "blacklist_record_id": str(appeal.blacklist_record_id),
@@ -628,10 +648,10 @@ def serialize_appeal(appeal: BlacklistAppeal) -> dict[str, Any]:
         "statement": appeal.statement,
         "status": appeal.status,
         "decided_by_id": str(appeal.decided_by_id) if appeal.decided_by_id else None,
-        "decided_at": _iso(appeal.decided_at),
+        "decided_at": iso(appeal.decided_at),
         "decision_note": appeal.decision_note,
-        "created_at": _iso(appeal.created_at),
-        "updated_at": _iso(appeal.updated_at),
+        "created_at": iso(appeal.created_at),
+        "updated_at": iso(appeal.updated_at),
     }
 
 
@@ -641,6 +661,11 @@ def serialize_blacklist_entry(
     admin: bool,
     detail: bool = False,
 ) -> dict[str, Any]:
+    """Return the JSON-ready representation of a blacklist entry.
+
+    ``admin`` adds the governance fields (backing report, deciding and lifting
+    administrators, evidence count); ``detail`` adds the entry's appeals.
+    """
     data: dict[str, Any] = {
         "id": str(entry.id),
         "subject_type": entry.subject_type,
@@ -648,10 +673,10 @@ def serialize_blacklist_entry(
         "reason_code": entry.reason_code,
         "finding": entry.finding,
         "active": entry.lifted_at is None,
-        "lifted_at": _iso(entry.lifted_at),
+        "lifted_at": iso(entry.lifted_at),
         "lift_reason": entry.lift_reason,
-        "created_at": _iso(entry.created_at),
-        "updated_at": _iso(entry.updated_at),
+        "created_at": iso(entry.created_at),
+        "updated_at": iso(entry.updated_at),
     }
     if admin:
         data["fraud_report_id"] = str(entry.fraud_report_id)

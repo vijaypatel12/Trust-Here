@@ -11,12 +11,18 @@ import {
   XCircle,
   CalendarOff,
   Lock,
-  Eye,
-  EyeOff,
 } from 'lucide-react';
 import Card from '../Card';
 import Badge from '../Badge';
+import MaskedValue from '../common/MaskedValue';
 import { formatDate } from '../../utils/helpers';
+
+/** Status shown when a record's status is missing or unrecognised. */
+const FALLBACK_STATUS = 'Pending';
+const NOT_EXTRACTED = 'Not extracted';
+
+/** CTC visibility modes: the owner may toggle a masked value; protected never exposes it. */
+const CTC_VISIBILITY = Object.freeze({ OWNER: 'owner', PROTECTED: 'protected' });
 
 const STATUS_META = {
   Verified: {
@@ -53,9 +59,47 @@ const STATUS_META = {
   },
 };
 
+/**
+ * Builds the extracted-metadata tiles for an offer record.
+ *
+ * @param {object} record - Offer record.
+ * @returns {Array<{label: string, value: string, icon: import('react').ComponentType, mono?: boolean}>}
+ */
+function buildExtractedFields(record) {
+  const issueDate = record.issueDate || record.uploadDate;
+  return [
+    { label: 'Candidate Name', value: record.candidateName || NOT_EXTRACTED, icon: User },
+    { label: 'Company Name', value: record.companyName || NOT_EXTRACTED, icon: Building2 },
+    { label: 'Job Role', value: record.jobRole || NOT_EXTRACTED, icon: Briefcase },
+    {
+      label: 'Offer ID',
+      value: record.offerId || record.id || 'Not assigned',
+      icon: Hash,
+      mono: true,
+    },
+    {
+      label: 'Issue Date',
+      value: issueDate ? formatDate(issueDate) : NOT_EXTRACTED,
+      icon: Calendar,
+    },
+  ];
+}
+
+/**
+ * Card summarising an offer's extracted metadata and backend verification
+ * status. CTC is never shown in clear text by default: the owner can toggle a
+ * masked value, while protected views only see a consent-required notice.
+ * Renders nothing without a record.
+ *
+ * @param {object} props
+ * @param {object} [props.record] - Offer record (status, extracted fields, ctc, dates).
+ * @param {'owner'|'protected'} [props.ctcVisibility='owner'] - Who is viewing the CTC.
+ * @param {string} [props.title] - Card title.
+ * @param {string} [props.subtitle] - Card description.
+ */
 export default function OfferVerificationCard({
   record,
-  ctcVisibility = 'owner', // 'owner' (mask + toggle) | 'protected' (never expose)
+  ctcVisibility = CTC_VISIBILITY.OWNER,
   title = 'Offer Verification Result',
   subtitle = 'Extracted offer metadata and backend verification status',
 }) {
@@ -63,51 +107,10 @@ export default function OfferVerificationCard({
 
   if (!record) return null;
 
-  const statusKey = STATUS_META[record.status] ? record.status : 'Pending';
+  const statusKey = STATUS_META[record.status] ? record.status : FALLBACK_STATUS;
   const meta = STATUS_META[statusKey];
   const StatusIcon = meta.icon;
-
-  const issueDateDisplay = record.issueDate || record.uploadDate;
-  const offerIdDisplay = record.offerId || record.id;
-
-  const renderCtcValue = () => {
-    if (ctcVisibility === 'protected' || !record.ctc) {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-navy-700">
-          <Lock className="h-3.5 w-3.5" />
-          Protected (Consent Required)
-        </span>
-      );
-    }
-
-    return (
-      <div className="flex items-center gap-2">
-        <span className="font-mono text-sm font-bold text-navy-900">
-          {revealCtc ? record.ctc : '••••••••'}
-        </span>
-        <button
-          type="button"
-          onClick={() => setRevealCtc((v) => !v)}
-          aria-label={revealCtc ? 'Hide CTC' : 'Reveal CTC'}
-          className="rounded-md p-1 text-gray-400 hover:bg-white hover:text-navy-700"
-        >
-          {revealCtc ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-        </button>
-      </div>
-    );
-  };
-
-  const fields = [
-    { label: 'Candidate Name', value: record.candidateName || 'Not extracted', icon: User },
-    { label: 'Company Name', value: record.companyName || 'Not extracted', icon: Building2 },
-    { label: 'Job Role', value: record.jobRole || 'Not extracted', icon: Briefcase },
-    { label: 'Offer ID', value: offerIdDisplay || 'Not assigned', icon: Hash, mono: true },
-    {
-      label: 'Issue Date',
-      value: issueDateDisplay ? formatDate(issueDateDisplay) : 'Not extracted',
-      icon: Calendar,
-    },
-  ];
+  const isCtcProtected = ctcVisibility === CTC_VISIBILITY.PROTECTED || !record.ctc;
 
   return (
     <Card>
@@ -121,7 +124,7 @@ export default function OfferVerificationCard({
         </Badge>
       </Card.Header>
 
-      {/* Verification Status Callout */}
+      {/* Verification status callout */}
       <div className={`mb-5 flex items-start gap-3 rounded-xl border p-3.5 text-xs ${meta.boxClass}`}>
         <StatusIcon className="mt-0.5 h-4 w-4 shrink-0" />
         <div>
@@ -137,13 +140,10 @@ export default function OfferVerificationCard({
         </div>
       </div>
 
-      {/* Extracted Information Grid */}
+      {/* Extracted information grid */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {fields.map(({ label, value, icon: Icon, mono }) => (
-          <div
-            key={label}
-            className="rounded-xl border border-gray-100 bg-gray-50/80 p-3.5"
-          >
+        {buildExtractedFields(record).map(({ label, value, icon: Icon, mono }) => (
+          <div key={label} className="rounded-xl border border-gray-100 bg-gray-50/80 p-3.5">
             <p className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-gray-400">
               <Icon className="h-3.5 w-3.5 text-navy-600" />
               {label}
@@ -159,7 +159,7 @@ export default function OfferVerificationCard({
           </div>
         ))}
 
-        {/* CTC (Privacy-Preserving) */}
+        {/* CTC (privacy-preserving) */}
         <div className="rounded-xl border border-navy-100 bg-navy-50/40 p-3.5">
           <p className="flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-gray-500">
             <span className="inline-flex items-center gap-1.5">
@@ -168,7 +168,23 @@ export default function OfferVerificationCard({
             </span>
             <Lock className="h-3 w-3 text-navy-600" />
           </p>
-          <div className="mt-1.5">{renderCtcValue()}</div>
+          <div className="mt-1.5">
+            {isCtcProtected ? (
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-navy-700">
+                <Lock className="h-3.5 w-3.5" />
+                Protected (Consent Required)
+              </span>
+            ) : (
+              <MaskedValue
+                value={record.ctc}
+                revealed={revealCtc}
+                onToggle={() => setRevealCtc((v) => !v)}
+                subject="CTC"
+                valueClassName="font-bold"
+                buttonHoverClassName="hover:bg-white"
+              />
+            )}
+          </div>
         </div>
       </div>
     </Card>

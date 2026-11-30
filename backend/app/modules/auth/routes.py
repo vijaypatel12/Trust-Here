@@ -5,7 +5,7 @@ refresh-token rotation, and logout, as well as endpoints on ``me_bp`` for
 reading and updating the authenticated caller's profile shell.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -14,8 +14,6 @@ from flask_jwt_extended import (
     create_access_token,
     create_refresh_token,
     decode_token,
-    get_jwt,
-    get_jwt_identity,
     jwt_required,
     set_refresh_cookies,
     unset_refresh_cookies,
@@ -27,8 +25,9 @@ from app.errors import APIError
 from app.extensions import db
 from app.models.identity import CandidateProfile, Company, HRProfile, User
 from app.models.tokens import RefreshToken, TokenBlocklist
+from app.modules._validation import json_body, reject_unknown
 from app.modules.auth.validators import (
-    json_body,
+    COMPANY_MEMBER_ROLES,
     validate_display_name,
     validate_login,
     validate_phone,
@@ -40,7 +39,7 @@ from app.security.tokens import hash_token
 bp = Blueprint("auth", __name__)
 me_bp = Blueprint("me", __name__)
 
-_MEMBER_ROLES: tuple[str, ...] = ("hr", "company_admin")
+_PROFILE_UPDATE_FIELDS = frozenset({"display_name", "phone"})
 
 _USER_AGENT_MAX_LENGTH = 255
 _BEARER_PREFIX = "bearer "
@@ -59,12 +58,14 @@ _HTTP_UNPROCESSABLE_ENTITY = 422
 # Serialization
 # --------------------------------------------------------------------------- #
 def _company_id_for(user: User) -> str | None:
-    if user.role in _MEMBER_ROLES and user.hr_profile is not None:
+    """Return the id of the company an HR / company-admin user belongs to, if any."""
+    if user.role in COMPANY_MEMBER_ROLES and user.hr_profile is not None:
         return str(user.hr_profile.company_id)
     return None
 
 
 def _serialize_user(user: User) -> dict[str, Any]:
+    """Return the identity fields embedded in every token response."""
     return {
         "id": str(user.id),
         "email": user.email,
@@ -75,6 +76,7 @@ def _serialize_user(user: User) -> dict[str, Any]:
 
 
 def _serialize_me(user: User) -> dict[str, Any]:
+    """Return the identity fields plus the role-specific profile shell."""
     data = _serialize_user(user)
     data["display_name"] = None
     data["phone"] = None
@@ -90,6 +92,7 @@ def _serialize_me(user: User) -> dict[str, Any]:
 # Token helpers
 # --------------------------------------------------------------------------- #
 def _access_claims(user: User) -> dict[str, Any]:
+    """Return the custom claims (role, status, company) carried by an access token."""
     claims: dict[str, Any] = {"role": user.role, "status": user.status}
     company_id = _company_id_for(user)
     if company_id is not None:
@@ -98,22 +101,26 @@ def _access_claims(user: User) -> dict[str, Any]:
 
 
 def _expires_in() -> int:
+    """Return the access-token lifetime in whole seconds."""
     return int(current_app.config["JWT_ACCESS_TOKEN_EXPIRES"].total_seconds())
 
 
 def _refresh_ttl() -> timedelta:
+    """Return the configured refresh-token lifetime."""
     return current_app.config["JWT_REFRESH_TOKEN_EXPIRES"]
 
 
 def _issue_access_token(user: User) -> str:
+    """Create a signed access token for ``user``."""
     return create_access_token(identity=str(user.id), additional_claims=_access_claims(user))
 
 
 def _store_refresh_token(user: User, raw_refresh: str) -> RefreshToken:
+    """Add the server-side record of a refresh token to the session (hash only)."""
     row = RefreshToken(
         user_id=user.id,
         token_hash=hash_token(raw_refresh),
-        expires_at=datetime.now(timezone.utc) + _refresh_ttl(),
+        expires_at=datetime.now(UTC) + _refresh_ttl(),
         user_agent=(request.headers.get("User-Agent") or "")[:_USER_AGENT_MAX_LENGTH] or None,
         ip_address=_client_ip(),
     )
@@ -122,6 +129,7 @@ def _store_refresh_token(user: User, raw_refresh: str) -> RefreshToken:
 
 
 def _client_ip() -> str | None:
+    """Return the caller's address, preferring the first ``X-Forwarded-For`` hop."""
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:
         return forwarded.split(",")[0].strip()
@@ -129,6 +137,7 @@ def _client_ip() -> str | None:
 
 
 def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
+    """Attach the refresh token to ``response`` as an HttpOnly cookie."""
     set_refresh_cookies(
         response,
         raw_refresh,
@@ -137,6 +146,7 @@ def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
 
 
 def _token_response(user: User, access_token: str, status: int) -> Response:
+    """Build the JSON body shared by register, login and refresh."""
     return make_response(
         jsonify(
             {
@@ -153,6 +163,7 @@ def _token_response(user: User, access_token: str, status: int) -> Response:
 
 
 def _revoke_all_refresh_tokens(user_id: UUID, now: datetime) -> None:
+    """Mark every live refresh token of the user as revoked (not committed)."""
     rows = (
         db.session.execute(
             db.select(RefreshToken).where(
@@ -168,10 +179,113 @@ def _revoke_all_refresh_tokens(user_id: UUID, now: datetime) -> None:
 
 
 def _safe_decode(raw_token: str) -> dict[str, Any] | None:
+    """Decode a JWT, tolerating expiry; return ``None`` when it cannot be decoded."""
     try:
         return decode_token(raw_token, allow_expired=True)
-    except Exception:  # noqa: BLE001 - any malformed/expired token is ignored
+    except Exception:  # noqa: BLE001 - logout must succeed for any malformed token
         return None
+
+
+def _unauthorized() -> APIError:
+    """Build the uniform 401 used for every refresh failure (no detail is leaked)."""
+    return APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
+
+
+def _refresh_cookie() -> str | None:
+    """Return the raw refresh token sent in the refresh cookie, if any."""
+    return request.cookies.get(current_app.config["JWT_REFRESH_COOKIE_NAME"])
+
+
+def _find_refresh_token(raw_refresh: str) -> RefreshToken | None:
+    """Look up the server-side record of a raw refresh token by its hash."""
+    return db.session.execute(
+        db.select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw_refresh))
+    ).scalar_one_or_none()
+
+
+def _session_response(
+    user: User, access_token: str, refresh_token: str, status: int
+) -> Response:
+    """Build the token response and set the refresh cookie on it."""
+    response = _token_response(user, access_token, status)
+    _set_refresh_cookie(response, refresh_token)
+    return response
+
+
+def _create_profile(user: User, payload: dict[str, Any]) -> None:
+    """Add the candidate profile, or the HR profile and its company, for a new user.
+
+    An HR / company-admin user joins the existing non-rejected company that owns
+    the email domain; otherwise a new pending company is created for them.
+    """
+    if payload["role"] == "candidate":
+        db.session.add(CandidateProfile(user_id=user.id, full_name=payload["display_name"]))
+        return
+
+    company = db.session.execute(
+        db.select(Company).where(
+            Company.email_domain == payload["company_domain"],
+            Company.status != "rejected",
+        )
+    ).scalar_one_or_none()
+    if company is None:
+        company = Company(
+            legal_name=payload["company_legal_name"],
+            display_name=payload["company_legal_name"],
+            email_domain=payload["company_domain"],
+            status="pending",
+            created_by=user.id,
+        )
+        db.session.add(company)
+        db.session.flush()
+    db.session.add(
+        HRProfile(
+            user_id=user.id,
+            company_id=company.id,
+            member_role=payload["role"],
+            full_name=payload["display_name"],
+            status="pending",
+        )
+    )
+
+
+def _blocklist_bearer_token() -> str | None:
+    """Blocklist the access token in the ``Authorization`` header, if usable.
+
+    Returns the token's subject when the header carried a decodable access
+    token with a JTI, otherwise ``None``. Nothing is committed here.
+    """
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.lower().startswith(_BEARER_PREFIX):
+        return None
+    payload = _safe_decode(auth_header[_BEARER_PREFIX_LENGTH:].strip())
+    if not payload or payload.get("type") != "access":
+        return None
+    jti = payload.get("jti")
+    subject = payload.get("sub")
+    if not (jti and subject):
+        return None
+    already_blocked = db.session.execute(
+        db.select(TokenBlocklist.id).where(TokenBlocklist.jti == jti)
+    ).first()
+    if already_blocked is None:
+        db.session.add(TokenBlocklist(jti=jti, user_id=subject))
+    return subject
+
+
+def _revoke_refresh_cookie_token() -> str | None:
+    """Revoke the live refresh token in the cookie; return its subject if revoked."""
+    raw_refresh = _refresh_cookie()
+    if not raw_refresh:
+        return None
+    payload = _safe_decode(raw_refresh)
+    if not payload or payload.get("type") != "refresh":
+        return None
+    row = _find_refresh_token(raw_refresh)
+    if row is None or row.revoked_at is not None:
+        return None
+    row.revoked_at = datetime.now(UTC)
+    return payload.get("sub")
 
 
 # --------------------------------------------------------------------------- #
@@ -219,36 +333,7 @@ def register() -> Response:
     db.session.add(user)
     db.session.flush()
 
-    if is_candidate:
-        db.session.add(
-            CandidateProfile(user_id=user.id, full_name=payload["display_name"])
-        )
-    else:
-        company = db.session.execute(
-            db.select(Company).where(
-                Company.email_domain == payload["company_domain"],
-                Company.status != "rejected",
-            )
-        ).scalar_one_or_none()
-        if company is None:
-            company = Company(
-                legal_name=payload["company_legal_name"],
-                display_name=payload["company_legal_name"],
-                email_domain=payload["company_domain"],
-                status="pending",
-                created_by=user.id,
-            )
-            db.session.add(company)
-            db.session.flush()
-        db.session.add(
-            HRProfile(
-                user_id=user.id,
-                company_id=company.id,
-                member_role=payload["role"],
-                full_name=payload["display_name"],
-                status="pending",
-            )
-        )
+    _create_profile(user, payload)
 
     try:
         db.session.commit()
@@ -265,9 +350,7 @@ def register() -> Response:
 
     record("auth.register", "allow", actor_user_id=user.id, metadata={"role": user.role})
 
-    response = _token_response(user, access_token, _HTTP_CREATED)
-    _set_refresh_cookie(response, refresh_token)
-    return response
+    return _session_response(user, access_token, refresh_token, _HTTP_CREATED)
 
 
 @bp.post("/login")
@@ -322,9 +405,7 @@ def login() -> Response:
 
     record("auth.login", "allow", actor_user_id=user.id)
 
-    response = _token_response(user, access_token, _HTTP_OK)
-    _set_refresh_cookie(response, refresh_token)
-    return response
+    return _session_response(user, access_token, refresh_token, _HTTP_OK)
 
 
 @bp.post("/refresh")
@@ -346,21 +427,14 @@ def refresh() -> Response:
         token set in an HttpOnly cookie. Raises ``APIError`` (401) when the
         token is missing, unknown, revoked, or expired, or (403) if suspended.
     """
-    raw_refresh = request.cookies.get(
-        current_app.config["JWT_REFRESH_COOKIE_NAME"]
-    )
+    raw_refresh = _refresh_cookie()
     if not raw_refresh:
-        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
+        raise _unauthorized()
 
-    now = datetime.now(timezone.utc)
-    row = db.session.execute(
-        db.select(RefreshToken).where(
-            RefreshToken.token_hash == hash_token(raw_refresh)
-        )
-    ).scalar_one_or_none()
-
+    now = datetime.now(UTC)
+    row = _find_refresh_token(raw_refresh)
     if row is None:
-        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
+        raise _unauthorized()
 
     if row.revoked_at is not None:
         # A rotated token was replayed: assume theft and burn the whole family.
@@ -372,14 +446,14 @@ def refresh() -> Response:
             actor_user_id=row.user_id,
             metadata={"reason": "refresh_reuse_detected"},
         )
-        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
+        raise _unauthorized()
 
     if row.expires_at <= now:
-        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
+        raise _unauthorized()
 
     user = db.session.get(User, row.user_id)
     if user is None:
-        raise APIError("unauthorized", "Authentication failed.", _HTTP_UNAUTHORIZED)
+        raise _unauthorized()
     if user.status == "suspended":
         raise APIError(
             "account_suspended", "This account has been suspended.", _HTTP_FORBIDDEN
@@ -395,9 +469,7 @@ def refresh() -> Response:
 
     record("auth.refresh", "allow", actor_user_id=user.id)
 
-    response = _token_response(user, access_token, _HTTP_OK)
-    _set_refresh_cookie(response, new_refresh)
-    return response
+    return _session_response(user, access_token, new_refresh, _HTTP_OK)
 
 
 @bp.post("/logout")
@@ -417,36 +489,9 @@ def logout() -> Response:
     Response:
         204 empty response with refresh cookies cleared.
     """
-    identity = None
-
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.lower().startswith(_BEARER_PREFIX):
-        payload = _safe_decode(auth_header[_BEARER_PREFIX_LENGTH:].strip())
-        if payload and payload.get("type") == "access":
-            jti = payload.get("jti")
-            subject = payload.get("sub")
-            if jti and subject:
-                exists = db.session.execute(
-                    db.select(TokenBlocklist.id).where(TokenBlocklist.jti == jti)
-                ).first()
-                if exists is None:
-                    db.session.add(TokenBlocklist(jti=jti, user_id=subject))
-                identity = subject
-
-    raw_refresh = request.cookies.get(
-        current_app.config["JWT_REFRESH_COOKIE_NAME"]
-    )
-    if raw_refresh:
-        payload = _safe_decode(raw_refresh)
-        if payload and payload.get("type") == "refresh":
-            row = db.session.execute(
-                db.select(RefreshToken).where(
-                    RefreshToken.token_hash == hash_token(raw_refresh)
-                )
-            ).scalar_one_or_none()
-            if row is not None and row.revoked_at is None:
-                row.revoked_at = datetime.now(timezone.utc)
-                identity = identity or payload.get("sub")
+    access_subject = _blocklist_bearer_token()
+    refresh_subject = _revoke_refresh_cookie_token()
+    identity = access_subject or refresh_subject
 
     db.session.commit()
 
@@ -502,14 +547,7 @@ def update_me() -> Response:
     user = current_user()
     payload = json_body()
 
-    unknown = set(payload) - {"display_name", "phone"}
-    if unknown:
-        raise APIError(
-            "validation_error",
-            "Unsupported fields in request.",
-            _HTTP_UNPROCESSABLE_ENTITY,
-            {field: "not updatable" for field in sorted(unknown)},
-        )
+    reject_unknown(payload, _PROFILE_UPDATE_FIELDS, reason="not updatable")
     if not payload:
         raise APIError(
             "validation_error",

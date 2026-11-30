@@ -17,8 +17,9 @@ audited.
 """
 
 import uuid
+from typing import Any
 
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, jsonify
 from sqlalchemy import func
 
 from app.audit import record
@@ -27,21 +28,22 @@ from app.extensions import db
 from app.models.extraction import SUBMISSION_STATUSES
 from app.models.offers import Offer
 from app.models.verification import VerificationSignal
+from app.modules._validation import choice_query_arg, int_query_arg, json_body
 from app.modules.verification import engine, extraction_service, service
 from app.modules.verification.extraction_validators import (
     optional_json_body,
-    required_json_body,
     validate_extract_request,
     validate_submission_decision_request,
     validate_submit_request,
 )
-from app.modules.verification.validators import json_body, validate_decision
+from app.modules.verification.validators import validate_decision
 from app.security.rbac import ADMIN_ROLE, current_user, require_auth, require_roles
 
 bp = Blueprint("verification", __name__)
 
 DEFAULT_PAGE_LIMIT = 20
 MAX_PAGE_LIMIT = 100
+MAX_PAGE_OFFSET = 1_000_000
 
 
 # --------------------------------------------------------------------------- #
@@ -54,29 +56,26 @@ def _require_viewable(offer_id: uuid.UUID) -> tuple[Offer, bool]:
     ``404`` rather than ``403`` so the offer's existence is not disclosed.
     """
     user = current_user()
-    offer = db.session.get(Offer, offer_id)
-    if offer is None:
-        raise APIError("not_found", "Offer not found.", 404)
-
-    if user.role == ADMIN_ROLE:
-        return offer, True
-    if offer.candidate_user_id == user.id:
-        return offer, False
-    company = service.issuer_company(user)
-    if company is not None and service.company_matches_offer(company, offer):
-        return offer, False
-    raise APIError("not_found", "Offer not found.", 404)
+    offer = service.require_viewable_offer(offer_id, user)
+    return offer, user.role == ADMIN_ROLE
 
 
 # --------------------------------------------------------------------------- #
 # Serialization
 # --------------------------------------------------------------------------- #
-def _signal_for(offer: Offer):
-    """The latest persisted signal, or a transient read-only one for display."""
+def _signal_for(offer: Offer) -> VerificationSignal | engine.SignalResult:
+    """Return the latest persisted signal, or a transient read-only one for display."""
     return service.latest_signal(offer) or engine.compute_signal(offer)
 
 
-def _serialize_signal(offer: Offer, signal, *, admin: bool) -> dict:
+def _serialize_signal(
+    offer: Offer, signal: VerificationSignal | engine.SignalResult, *, admin: bool
+) -> dict[str, Any]:
+    """Serialize an offer's verification status and signal for the caller's role.
+
+    Other offers' ids and similarity scores are administrator-only; everyone
+    else only learns whether a duplicate is suspected.
+    """
     reasons = list(getattr(signal, "reasons", []) or [])
     data = {
         "offer_id": str(offer.id),
@@ -103,46 +102,8 @@ def _serialize_signal(offer: Offer, signal, *, admin: bool) -> dict:
     return data
 
 
-def _int_arg(name: str, default: int, *, maximum: int) -> int:
-    raw = request.args.get(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        raise APIError(
-            "validation_error", f"{name} must be an integer.", 422, {name: "invalid"}
-        ) from None
-    if value < 0:
-        raise APIError(
-            "validation_error", f"{name} must not be negative.", 422, {name: "invalid"}
-        )
-    return min(value, maximum)
-
-
-# --------------------------------------------------------------------------- #
-# Routes
-# --------------------------------------------------------------------------- #
-@bp.get("/offers/<uuid:offer_id>")
-@require_auth()
-def read_offer_verification(offer_id: uuid.UUID) -> Response:
-    """Return the current verification signal and status for a viewable offer."""
-    offer, admin = _require_viewable(offer_id)
-    return jsonify({"data": _serialize_signal(offer, _signal_for(offer), admin=admin)})
-
-
-@bp.get("/queue")
-@require_roles(ADMIN_ROLE)
-def review_queue() -> Response:
-    """Return the paginated administrator review queue of pending offers."""
-    limit = _int_arg("limit", DEFAULT_PAGE_LIMIT, maximum=MAX_PAGE_LIMIT)
-    offset = _int_arg("offset", 0, maximum=1_000_000)
-
-    pending = service.latest_status_ids(service.PENDING)
-    pending_count = db.session.scalar(
-        db.select(func.count()).select_from(pending.subquery())
-    )
-
+def _count_extract_failed() -> int:
+    """Count offers whose latest signal carries an extraction-failure reason code."""
     latest_signals = (
         db.select(
             VerificationSignal.offer_id,
@@ -162,11 +123,50 @@ def review_queue() -> Response:
     reason_rows = db.session.execute(
         db.select(latest_signals.c.reasons).where(latest_signals.c.rn == 1)
     ).scalars()
-    extract_failed = sum(
+    return sum(
         1
         for reasons in reason_rows
         if set(reasons or []) & engine.EXTRACT_FAILED_CODES
     )
+
+
+def _serialize_queue_item(offer: Offer) -> dict[str, Any]:
+    """Serialize one pending offer for the administrator review queue."""
+    signal = service.latest_signal(offer)
+    return {
+        "offer_id": str(offer.id),
+        "role_title": offer.role_title,
+        "source": offer.source,
+        "declared_company_name": offer.declared_company_name,
+        "issued_on": offer.issued_on.isoformat() if offer.issued_on else None,
+        "status": engine.verification_status(offer),
+        "reasons": list(getattr(signal, "reasons", []) or []) if signal else [],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Routes
+# --------------------------------------------------------------------------- #
+@bp.get("/offers/<uuid:offer_id>")
+@require_auth()
+def read_offer_verification(offer_id: uuid.UUID) -> Response:
+    """Return the current verification signal and status for a viewable offer."""
+    offer, admin = _require_viewable(offer_id)
+    return jsonify({"data": _serialize_signal(offer, _signal_for(offer), admin=admin)})
+
+
+@bp.get("/queue")
+@require_roles(ADMIN_ROLE)
+def review_queue() -> Response:
+    """Return the paginated administrator review queue of pending offers."""
+    limit = int_query_arg("limit", DEFAULT_PAGE_LIMIT, maximum=MAX_PAGE_LIMIT)
+    offset = int_query_arg("offset", 0, maximum=MAX_PAGE_OFFSET)
+
+    pending = service.latest_status_ids(service.PENDING)
+    pending_count = db.session.scalar(
+        db.select(func.count()).select_from(pending.subquery())
+    )
+    extract_failed = _count_extract_failed()
 
     offers = (
         db.session.execute(
@@ -180,21 +180,6 @@ def review_queue() -> Response:
         .all()
     )
 
-    items = []
-    for offer in offers:
-        signal = service.latest_signal(offer)
-        items.append(
-            {
-                "offer_id": str(offer.id),
-                "role_title": offer.role_title,
-                "source": offer.source,
-                "declared_company_name": offer.declared_company_name,
-                "issued_on": offer.issued_on.isoformat() if offer.issued_on else None,
-                "status": engine.verification_status(offer),
-                "reasons": list(getattr(signal, "reasons", []) or []) if signal else [],
-            }
-        )
-
     return jsonify(
         {
             "data": {
@@ -202,7 +187,7 @@ def review_queue() -> Response:
                 "extract_failed": extract_failed,
                 "limit": limit,
                 "offset": offset,
-                "items": items,
+                "items": [_serialize_queue_item(offer) for offer in offers],
             }
         }
     )
@@ -274,7 +259,8 @@ def extract_offer_fields(offer_id: uuid.UUID) -> tuple[Response, int]:
     offer = extraction_service.authorize_offer_access(offer_id, user)
     include_comp = extraction_service.can_view_extracted_compensation(offer, user)
 
-    status_code = 201 if extraction.extraction_status in {"extracted", "partial"} else 200
+    usable = extraction.extraction_status in extraction_service.USABLE_EXTRACTION_STATUSES
+    status_code = 201 if usable else 200
     return (
         jsonify(
             {
@@ -342,14 +328,9 @@ def submit_extracted_offer(offer_id: uuid.UUID) -> tuple[Response, int]:
 def list_verification_submissions() -> Response:
     """List extracted submissions awaiting authorized verification."""
     user = current_user()
-    status_filter = request.args.get("status")
-    if status_filter is not None and status_filter not in SUBMISSION_STATUSES:
-        raise APIError(
-            "validation_error",
-            "Unknown verification submission status filter.",
-            422,
-            {"status": "unsupported"},
-        )
+    status_filter = choice_query_arg(
+        "status", SUBMISSION_STATUSES, "Unknown verification submission status filter."
+    )
     submissions = extraction_service.list_authorized_submissions(
         actor=user, status_filter=status_filter
     )
@@ -379,7 +360,7 @@ def get_verification_submission(submission_id: uuid.UUID) -> Response:
 def decide_verification_submission(submission_id: uuid.UUID) -> Response:
     """Allow an administrator or approved claimed-company HR to record a decision."""
     user = current_user()
-    params = validate_submission_decision_request(required_json_body())
+    params = validate_submission_decision_request(json_body())
     submission = extraction_service.record_authorized_submission_decision(
         submission_id,
         actor=user,

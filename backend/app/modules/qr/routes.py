@@ -43,16 +43,9 @@ def _require_manageable(offer_id: uuid.UUID) -> Offer:
     Only an administrator or an active member of the offer's issuing company
     qualifies; everyone else gets ``404`` so the offer's existence is hidden.
     """
-    user = current_user()
-    offer = db.session.get(Offer, offer_id)
-    if offer is None:
-        raise APIError("not_found", "Offer not found.", 404)
-    if user.role == ADMIN_ROLE:
-        return offer
-    company = verification_service.issuer_company(user)
-    if company is not None and verification_service.company_matches_offer(company, offer):
-        return offer
-    raise APIError("not_found", "Offer not found.", 404)
+    return verification_service.require_viewable_offer(
+        offer_id, current_user(), allow_owner=False
+    )
 
 
 def _require_viewable(offer_id: uuid.UUID) -> Offer:
@@ -61,16 +54,7 @@ def _require_viewable(offer_id: uuid.UUID) -> Offer:
     The owner, an active member of the offer's company and any administrator may
     read the QR image.
     """
-    user = current_user()
-    offer = db.session.get(Offer, offer_id)
-    if offer is None:
-        raise APIError("not_found", "Offer not found.", 404)
-    if user.role == ADMIN_ROLE or offer.candidate_user_id == user.id:
-        return offer
-    company = verification_service.issuer_company(user)
-    if company is not None and verification_service.company_matches_offer(company, offer):
-        return offer
-    raise APIError("not_found", "Offer not found.", 404)
+    return verification_service.require_viewable_offer(offer_id, current_user())
 
 
 # --------------------------------------------------------------------------- #
@@ -78,7 +62,7 @@ def _require_viewable(offer_id: uuid.UUID) -> Offer:
 # --------------------------------------------------------------------------- #
 @bp.post("/generate/<uuid:offer_id>")
 @require_roles(*MANAGE_ROLES)
-def generate_qr(offer_id: uuid.UUID):
+def generate_qr(offer_id: uuid.UUID) -> tuple[Response, int]:
     """Mint a QR verification token for a verified offer."""
     user = current_user()
     offer = _require_manageable(offer_id)
@@ -104,7 +88,7 @@ def generate_qr(offer_id: uuid.UUID):
 
 @bp.get("/<uuid:offer_id>/image")
 @require_roles(*VIEW_ROLES)
-def get_qr_image(offer_id: uuid.UUID):
+def get_qr_image(offer_id: uuid.UUID) -> Response:
     """Return the current QR code (PNG) for the offer."""
     offer = _require_viewable(offer_id)
     row = qr_service.active_token(offer)
@@ -120,7 +104,7 @@ def get_qr_image(offer_id: uuid.UUID):
 
 @bp.post("/<uuid:offer_id>/revoke")
 @require_roles(*MANAGE_ROLES)
-def revoke_qr(offer_id: uuid.UUID):
+def revoke_qr(offer_id: uuid.UUID) -> Response:
     """Revoke the offer's current QR token so its link stops verifying."""
     user = current_user()
     offer = _require_manageable(offer_id)
@@ -144,12 +128,13 @@ def revoke_qr(offer_id: uuid.UUID):
 # Public endpoint
 # --------------------------------------------------------------------------- #
 def _public_limit() -> str:
+    """Return the rate limit applied to the public verification endpoint."""
     return current_app.config.get("QR_PUBLIC_RATE_LIMIT", qr_config.PUBLIC_RATE_LIMIT)
 
 
 @public_bp.get("/verify/<string:token>")
 @limiter.limit(_public_limit)
-def public_verify(token: str):
+def public_verify(token: str) -> Response:
     """Public verification lookup. No login required; rate limited.
 
     An invalid, expired or revoked token yields the same generic message so the

@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
@@ -25,6 +26,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
 from app.models.offers import COMPENSATION_GROUP
+
+if TYPE_CHECKING:
+    from app.models.identity import Company, User
+    from app.models.offers import Offer
 
 EXTRACTION_TEXT_SOURCES = ("embedded", "ocr", "hybrid", "none")
 EXTRACTION_STATUSES = ("extracted", "partial", "failed", "needs_password")
@@ -165,11 +170,11 @@ class OfferExtraction(TimestampMixin, db.Model):
         DateTime(timezone=True),
     )
 
-    offer: Mapped["Offer"] = relationship()
-    triggered_by: Mapped["User | None"] = relationship(
+    offer: Mapped[Offer] = relationship()
+    triggered_by: Mapped[User | None] = relationship(
         foreign_keys=[triggered_by_user_id],
     )
-    submissions: Mapped[list["VerificationSubmission"]] = relationship(
+    submissions: Mapped[list[VerificationSubmission]] = relationship(
         back_populates="extraction",
     )
 
@@ -249,10 +254,10 @@ class VerificationSubmission(TimestampMixin, db.Model):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     decision_note: Mapped[str | None] = mapped_column(Text)
 
-    offer: Mapped["Offer"] = relationship()
+    offer: Mapped[Offer] = relationship()
     extraction: Mapped[OfferExtraction] = relationship(back_populates="submissions")
-    submitted_by: Mapped["User"] = relationship(foreign_keys=[submitted_by_user_id])
-    claimed_company: Mapped["Company | None"] = relationship(
+    submitted_by: Mapped[User] = relationship(foreign_keys=[submitted_by_user_id])
+    claimed_company: Mapped[Company | None] = relationship(
         foreign_keys=[claimed_company_id],
     )
-    reviewed_by: Mapped["User | None"] = relationship(foreign_keys=[reviewed_by_user_id])
+    reviewed_by: Mapped[User | None] = relationship(foreign_keys=[reviewed_by_user_id])

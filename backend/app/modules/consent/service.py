@@ -13,8 +13,10 @@ cannot retroactively redact.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import update
 
@@ -30,12 +32,16 @@ from app.modules.verification import engine as verification_engine
 COMPENSATION_FIELD_ORDER = CONSENT_FIELDS
 VERIFIED = "Verified"
 
+# Statuses in which a consent still occupies its (candidate, company, offer,
+# purpose) slot: it blocks a second one and can still be revoked or expire.
+OPEN_STATUSES = ("requested", "granted")
+
 
 # --------------------------------------------------------------------------- #
 # Caller membership
 # --------------------------------------------------------------------------- #
 def member_company(user: User) -> Company | None:
-    """The company an active HR / company-admin caller acts for, else ``None``."""
+    """Return the company an active HR / company-admin caller acts for, else ``None``."""
     profile = getattr(user, "hr_profile", None)
     if profile is None or profile.status != "active":
         return None
@@ -43,6 +49,7 @@ def member_company(user: User) -> Company | None:
 
 
 def is_offer_verified(offer: Offer) -> bool:
+    """Return whether the offer's current verification status is ``Verified``."""
     return verification_engine.verification_status(offer) == VERIFIED
 
 
@@ -51,7 +58,7 @@ def is_offer_verified(offer: Offer) -> bool:
 # --------------------------------------------------------------------------- #
 def matching_active_grant(
     company: Company,
-    candidate_user_id,
+    candidate_user_id: uuid.UUID,
     offer: Offer,
     *,
     purpose: str | None = None,
@@ -62,7 +69,7 @@ def matching_active_grant(
     enforced by time here, so access stops even before the sweep invalidates the
     row's status.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stmt = db.select(ConsentRequest).where(
         ConsentRequest.candidate_user_id == candidate_user_id,
         ConsentRequest.grantee_company_id == company.id,
@@ -76,10 +83,10 @@ def matching_active_grant(
     return db.session.scalars(stmt).first()
 
 
-def authorized_compensation(consent: ConsentRequest, offer: Offer) -> dict:
+def authorized_compensation(consent: ConsentRequest, offer: Offer) -> dict[str, Any]:
     """Return only the offer's non-null fields that the consent names."""
     scope = set(consent.field_scope or [])
-    data: dict = {}
+    data: dict[str, Any] = {}
     for field in COMPENSATION_FIELD_ORDER:
         if field not in scope:
             continue
@@ -90,18 +97,25 @@ def authorized_compensation(consent: ConsentRequest, offer: Offer) -> dict:
     return data
 
 
-def _json_value(value):
+def _json_value(value: Any) -> Any:
+    """Convert a ``Decimal`` amount to a JSON-serialisable float; pass others through."""
     if isinstance(value, Decimal):
         return float(value)
     return value
 
 
-def _existing_for_key(candidate_user_id, company_id, offer_id, purpose):
+def _existing_for_key(
+    candidate_user_id: uuid.UUID,
+    company_id: uuid.UUID,
+    offer_id: uuid.UUID | None,
+    purpose: str,
+) -> ConsentRequest | None:
+    """Return the open consent already occupying this candidate/company/offer/purpose."""
     stmt = db.select(ConsentRequest).where(
         ConsentRequest.candidate_user_id == candidate_user_id,
         ConsentRequest.grantee_company_id == company_id,
         ConsentRequest.purpose == purpose,
-        ConsentRequest.status.in_(("requested", "granted")),
+        ConsentRequest.status.in_(OPEN_STATUSES),
     )
     if offer_id is None:
         stmt = stmt.where(ConsentRequest.offer_id.is_(None))
@@ -110,7 +124,8 @@ def _existing_for_key(candidate_user_id, company_id, offer_id, purpose):
     return db.session.scalars(stmt).first()
 
 
-def _notify(user_id, event_type: str, title: str, body: str) -> None:
+def _notify(user_id: uuid.UUID, event_type: str, title: str, body: str) -> None:
+    """Queue an in-app notification for ``user_id`` in the current transaction."""
     db.session.add(
         Notification(
             user_id=user_id,
@@ -124,7 +139,14 @@ def _notify(user_id, event_type: str, title: str, body: str) -> None:
 # --------------------------------------------------------------------------- #
 # Create
 # --------------------------------------------------------------------------- #
-def _load_owned_offer(offer_id, candidate_user_id) -> Offer | None:
+def _load_owned_offer(
+    offer_id: uuid.UUID | None, candidate_user_id: uuid.UUID
+) -> Offer | None:
+    """Return the candidate's verified offer a consent is scoped to, if one is named.
+
+    ``None`` means the consent is not tied to a single offer. An offer that is
+    missing or belongs to someone else is a 404; an unverified one is a 409.
+    """
     if offer_id is None:
         return None
     offer = db.session.get(Offer, offer_id)
@@ -139,17 +161,22 @@ def _load_owned_offer(offer_id, candidate_user_id) -> Offer | None:
     return offer
 
 
-def create_grant(
+def create_grant(  # noqa: PLR0913 - keyword-only; one argument per validated field
     *,
     candidate: User,
     grantee_company: Company,
     grantee_user: User | None,
-    offer_id,
+    offer_id: uuid.UUID | None,
     purpose: str,
     field_scope: list[str],
     expires_at: datetime,
 ) -> ConsentRequest:
-    """A candidate grants access directly."""
+    """Record a consent that a candidate grants to a company directly.
+
+    The company must be approved, a named offer must be the candidate's own
+    verified offer, and no other open consent may exist for the same company,
+    purpose and offer.
+    """
     if grantee_company.status != "approved":
         raise APIError(
             "company_not_approved",
@@ -177,7 +204,7 @@ def create_grant(
         field_scope=list(field_scope),
         status="granted",
         expires_at=expires_at,
-        decided_at=datetime.now(timezone.utc),
+        decided_at=datetime.now(UTC),
     )
     db.session.add(consent)
     db.session.commit()
@@ -197,17 +224,20 @@ def create_grant(
     return consent
 
 
-def create_request(
+def create_request(  # noqa: PLR0913 - keyword-only; one argument per validated field
     *,
     requester: User,
     company: Company,
-    candidate_user_id,
-    offer_id,
+    candidate_user_id: uuid.UUID,
+    offer_id: uuid.UUID | None,
     purpose: str,
     field_scope: list[str],
     expires_at: datetime,
 ) -> ConsentRequest:
-    """An HR / company admin asks a candidate for scoped access."""
+    """Record an HR / company admin's request for scoped access and notify the candidate.
+
+    The request stays ``requested`` until the candidate decides on it.
+    """
     if company.status != "approved":
         raise APIError(
             "company_not_approved",
@@ -224,7 +254,11 @@ def create_request(
         candidate.id, company.id, offer.id if offer else None, purpose
     )
     if existing is not None:
-        code = "consent_already_granted" if existing.status == "granted" else "consent_request_pending"
+        code = (
+            "consent_already_granted"
+            if existing.status == "granted"
+            else "consent_request_pending"
+        )
         raise APIError(
             code,
             "A consent for this company, purpose, and offer already exists.",
@@ -271,6 +305,7 @@ def create_request(
 # Decide / revoke
 # --------------------------------------------------------------------------- #
 def _require_subject(consent: ConsentRequest, actor: User) -> None:
+    """Raise a 404 unless ``actor`` is the candidate the consent is about."""
     # A non-subject caller gets 404 so consent ids cannot be probed.
     if consent.candidate_user_id != actor.id:
         raise APIError("not_found", "Consent request not found.", 404)
@@ -283,9 +318,14 @@ def decide_request(
     decision: str,
     note: str | None,
 ) -> ConsentRequest:
+    """Apply the candidate's ``grant`` / ``deny`` decision to a pending request.
+
+    A request whose window has already passed is marked ``expired`` and
+    rejected with a 409. The requesting member is notified of the outcome.
+    """
     _require_subject(consent, actor)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if consent.expires_at <= now:
         consent.status = "expired"
         db.session.commit()
@@ -326,11 +366,15 @@ def decide_request(
 def revoke(
     consent: ConsentRequest, *, actor: User, note: str | None = None
 ) -> ConsentRequest:
+    """Revoke a granted or pending consent on behalf of its candidate.
+
+    Revoking twice is a no-op; a denied or expired consent cannot be revoked.
+    """
     _require_subject(consent, actor)
 
     if consent.status == "revoked":
         return consent
-    if consent.status not in ("granted", "requested"):
+    if consent.status not in OPEN_STATUSES:
         raise APIError(
             "invalid_state",
             "Only a granted or pending consent can be revoked.",
@@ -338,7 +382,7 @@ def revoke(
         )
 
     consent.status = "revoked"
-    consent.decided_at = datetime.now(timezone.utc)
+    consent.decided_at = datetime.now(UTC)
     if note:
         consent.note = note
 
@@ -368,10 +412,10 @@ def revoke(
 def read_compensation(
     *,
     company: Company,
-    offer_id,
+    offer_id: uuid.UUID,
     purpose: str,
     actor: User,
-) -> dict:
+) -> dict[str, Any]:
     """Return the authorised compensation fields for one offer, always audited.
 
     No active consent returns ``404`` (never a hint that the offer exists), so a
@@ -380,20 +424,28 @@ def read_compensation(
     """
     offer = db.session.get(Offer, offer_id)
     if offer is None:
-        _audit_access(actor, offer_id, purpose, "deny", reason="offer_not_found")
+        _audit_access(actor, offer_id, "deny", {"purpose": purpose, "reason": "offer_not_found"})
         raise APIError("not_found", "Offer not found.", 404)
 
     consent = matching_active_grant(
         company, offer.candidate_user_id, offer, purpose=purpose
     )
     if consent is None:
-        _audit_access(actor, offer.id, purpose, "deny", reason="no_active_consent")
+        _audit_access(
+            actor, offer.id, "deny", {"purpose": purpose, "reason": "no_active_consent"}
+        )
         raise APIError("not_found", "Offer not found.", 404)
 
     if not is_offer_verified(offer):
         _audit_access(
-            actor, offer.id, purpose, "deny", reason="offer_not_verified",
-            consent_id=consent.id,
+            actor,
+            offer.id,
+            "deny",
+            {
+                "purpose": purpose,
+                "reason": "offer_not_verified",
+                "consent_id": str(consent.id),
+            },
         )
         raise APIError(
             "offer_not_verified",
@@ -405,10 +457,8 @@ def read_compensation(
     _audit_access(
         actor,
         offer.id,
-        purpose,
         "allow",
-        consent_id=consent.id,
-        field_names=sorted(fields),
+        {"purpose": purpose, "consent_id": str(consent.id), "fields": sorted(fields)},
     )
     return {
         "offer_id": str(offer.id),
@@ -421,22 +471,9 @@ def read_compensation(
 
 
 def _audit_access(
-    actor: User,
-    offer_id,
-    purpose: str,
-    outcome: str,
-    *,
-    reason: str | None = None,
-    consent_id=None,
-    field_names: list[str] | None = None,
+    actor: User, offer_id: uuid.UUID, outcome: str, metadata: dict[str, Any]
 ) -> None:
-    metadata = {"purpose": purpose}
-    if reason is not None:
-        metadata["reason"] = reason
-    if consent_id is not None:
-        metadata["consent_id"] = str(consent_id)
-    if field_names is not None:
-        metadata["fields"] = field_names
+    """Write the audit entry for one attempt (allowed or denied) to read compensation."""
     record(
         "compensation.access",
         outcome,
@@ -452,11 +489,11 @@ def _audit_access(
 # --------------------------------------------------------------------------- #
 def expire_stale_consents() -> int:
     """Invalidate pending / granted consents whose window has passed."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     result = db.session.execute(
         update(ConsentRequest)
         .where(
-            ConsentRequest.status.in_(("requested", "granted")),
+            ConsentRequest.status.in_(OPEN_STATUSES),
             ConsentRequest.expires_at <= now,
         )
         .values(status="expired")

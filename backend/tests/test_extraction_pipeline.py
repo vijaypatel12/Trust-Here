@@ -1,4 +1,11 @@
-"""Unit and integration tests for the PyMuPDF + EasyOCR offer extraction pipeline."""
+"""Unit and integration tests for the PyMuPDF + EasyOCR offer extraction pipeline.
+
+Part 1 runs the pipeline on synthetic PDFs (text layer, image-only scan, hybrid,
+encrypted, corrupt) with a stubbed EasyOCR reader, checking field parsing,
+confidence reporting and validation. Part 2 drives the HTTP flow: extraction is
+stored as unverified, compensation stays private, and only an issuer
+confirmation followed by an administrator decision reaches ``Verified``.
+"""
 
 from __future__ import annotations
 
@@ -12,22 +19,25 @@ from PIL import Image, ImageDraw
 
 from app.extensions import db
 from app.extraction import (
-    EXTRACTED_FIELD_KEYS,
     EasyOcrEngine,
     OfferExtractionService,
-    OfferExtractionValidator,
-    OfferFieldParser,
     PyMuPdfReader,
     extract_offer_document,
 )
-from app.models.extraction import OfferExtraction, VerificationSubmission
-from app.models.identity import User
+from app.models.extraction import OfferExtraction
 from app.models.offers import Offer, OfferVerification
+from tests.helpers import (
+    activate_member,
+    bearer,
+    register_candidate,
+    register_member,
+    set_role,
+    upload_offer_ok,
+)
 
 CAND = "cand_extract@example.com"
 HR = "hr@techcorp.example"
 ADMIN = "admin_extract@example.com"
-PW = "StrongPassw0rd!"
 
 
 # --------------------------------------------------------------------------- #
@@ -217,7 +227,11 @@ def test_hybrid_pdf_combines_embedded_and_ocr_pages():
             [
                 ([[40, 40], [200, 40], [200, 62], [40, 62]], "Annual CTC: INR 15,00,000", 0.87),
                 ([[40, 80], [250, 80], [250, 102], [40, 102]], "Fixed Pay: INR 12,00,000", 0.85),
-                ([[40, 120], [260, 120], [260, 142], [40, 142]], "Variable Pay: INR 3,00,000", 0.86),
+                (
+                    [[40, 120], [260, 120], [260, 142], [40, 142]],
+                    "Variable Pay: INR 3,00,000",
+                    0.86,
+                ),
             ]
         ]
     )
@@ -272,37 +286,24 @@ def test_encrypted_and_invalid_pdfs_fail_cleanly():
 # --------------------------------------------------------------------------- #
 # 2. Flask API & Persistence Tests: Unverified storage + Authorized Handoff
 # --------------------------------------------------------------------------- #
-def _register(client, email, role="candidate", company=None):
-    body = {
-        "email": email,
-        "password": PW,
-        "role": role,
-        "display_name": "Test User",
-    }
-    if company:
-        body["company_legal_name"] = company[0]
-        body["company_domain"] = company[1]
-    resp = client.post("/api/v1/auth/register", json=body)
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def _bearer(tok):
-    return {"Authorization": f"Bearer {tok}"}
+def decide_submission(client, token, submission_id, note):
+    """Post a ``Verified`` decision on a verification submission."""
+    return client.post(
+        f"/api/v1/verification/submissions/{submission_id}/decision",
+        headers=bearer(token),
+        json={"decision": "Verified", "note": note},
+    )
 
 
 def test_extraction_saves_unverified_data_respects_pay_privacy_and_dispatches_verification(client):
-    cand_tok = _register(client, CAND)
-    hr_tok = _register(client, HR, role="hr", company=("TechCorp India Pvt Ltd", "techcorp.example"))
-    hr_user = db.session.execute(db.select(User).where(User.email == HR)).scalar_one()
-    hr_user.status = "active"
-    hr_user.hr_profile.status = "active"
-    hr_user.hr_profile.company.status = "approved"
+    cand_tok = register_candidate(client, CAND, display_name="Test User")
+    hr_tok = register_member(
+        client, HR, "hr", ("TechCorp India Pvt Ltd", "techcorp.example"), display_name="Test User"
+    )
+    activate_member(HR)
 
-    admin_tok = _register(client, ADMIN)
-    admin_user = db.session.execute(db.select(User).where(User.email == ADMIN)).scalar_one()
-    admin_user.role = "administrator"
-    db.session.commit()
+    admin_tok = register_candidate(client, ADMIN, display_name="Test User")
+    set_role(ADMIN, "administrator")
 
     pdf_bytes = build_text_pdf(
         [
@@ -317,24 +318,20 @@ def test_extraction_saves_unverified_data_respects_pay_privacy_and_dispatches_ve
             "Variable Compensation: INR 4,00,000",
         ]
     )
-    upload_resp = client.post(
-        "/api/v1/offers",
-        data={
-            "file": (io.BytesIO(pdf_bytes), "offer.pdf", "application/pdf"),
-            "role_title": "SDE II",
-            "declared_company_name": "TechCorp India Pvt Ltd",
-            "declared_candidate_name": "Priya Sharma",
-        },
-        headers=_bearer(cand_tok),
-        content_type="multipart/form-data",
-    )
-    assert upload_resp.status_code == 202, upload_resp.get_json()
-    offer_id = upload_resp.get_json()["data"]["id"]
+    offer_id = upload_offer_ok(
+        client,
+        cand_tok,
+        content=pdf_bytes,
+        role_title="SDE II",
+        company="TechCorp India Pvt Ltd",
+        candidate="Priya Sharma",
+        issued_on=None,
+    )["id"]
 
     # Trigger extraction + authorized verification dispatch
     ext_resp = client.post(
         f"/api/v1/verification/offers/{offer_id}/extract",
-        headers=_bearer(cand_tok),
+        headers=bearer(cand_tok),
         json={"submit_for_verification": True, "target_channel": "dual_review"},
     )
     assert ext_resp.status_code == 201, ext_resp.get_json()
@@ -366,7 +363,7 @@ def test_extraction_saves_unverified_data_respects_pay_privacy_and_dispatches_ve
     # HR reading extractions without consent NEVER receives compensation fields
     hr_read = client.get(
         f"/api/v1/verification/offers/{offer_id}/extractions",
-        headers=_bearer(hr_tok),
+        headers=bearer(hr_tok),
     )
     assert hr_read.status_code == 200
     hr_ext = hr_read.get_json()["data"]["extractions"][0]
@@ -374,27 +371,21 @@ def test_extraction_saves_unverified_data_respects_pay_privacy_and_dispatches_ve
     assert "ctc" not in hr_ext["fields"]
 
     # Candidate cannot self-verify submission -> 403
-    self_verify = client.post(
-        f"/api/v1/verification/submissions/{submission_dto['id']}/decision",
-        headers=_bearer(cand_tok),
-        json={"decision": "Verified", "note": "Trying to self-verify"},
+    self_verify = decide_submission(
+        client, cand_tok, submission_dto["id"], "Trying to self-verify"
     )
     assert self_verify.status_code == 403
 
     # Approved company HR confirms issuance -> moves to pending_review for admin decision
-    hr_confirm = client.post(
-        f"/api/v1/verification/submissions/{submission_dto['id']}/decision",
-        headers=_bearer(hr_tok),
-        json={"decision": "Verified", "note": "Confirmed issued in company portal"},
+    hr_confirm = decide_submission(
+        client, hr_tok, submission_dto["id"], "Confirmed issued in company portal"
     )
     assert hr_confirm.status_code == 200, hr_confirm.get_json()
     assert hr_confirm.get_json()["data"]["status"] == "pending_review"
 
     # Authorized admin completes verification -> OfferVerification becomes Verified
-    admin_verify = client.post(
-        f"/api/v1/verification/submissions/{submission_dto['id']}/decision",
-        headers=_bearer(admin_tok),
-        json={"decision": "Verified", "note": "Issuer confirmed and extracted fields valid"},
+    admin_verify = decide_submission(
+        client, admin_tok, submission_dto["id"], "Issuer confirmed and extracted fields valid"
     )
     assert admin_verify.status_code == 200, admin_verify.get_json()
     assert admin_verify.get_json()["data"]["decision"] == "Verified"

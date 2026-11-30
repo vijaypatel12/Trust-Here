@@ -1,5 +1,8 @@
+"""Consent request model governing access to restricted compensation fields."""
+
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -7,6 +10,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.identity import Company, User
+    from app.models.offers import Offer
 
 CONSENT_STATUSES = ("requested", "granted", "denied", "revoked", "expired")
 CONSENT_PURPOSES = ("compensation_benchmark", "offer_confirmation")

@@ -1,6 +1,14 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Eye, EyeOff, Mail, Lock, ArrowRight, Loader2, CheckCircle2, ArrowLeft } from 'lucide-react';
+import { Mail, Lock, CheckCircle2 } from 'lucide-react';
+import AuthField from '../components/auth/AuthField';
+import {
+  AuthBackButton,
+  AuthError,
+  AuthHeading,
+  AuthSubmitButton,
+} from '../components/auth/AuthFormParts';
+import { hasErrors, isValidEmail } from '../components/common/validation';
 import { useAuth } from '../context/AuthContext';
 import { requestPasswordReset } from '../services/auth';
 import { getRoleHomePath } from '../utils/roles';
@@ -12,46 +20,132 @@ const DEMO_ACCOUNTS = [
   { role: 'Admin', email: 'admin@demo.com' },
 ];
 
+/** Shared password of the seeded demo accounts (shown on screen for evaluators). */
+const DEMO_PASSWORD = 'DemoPass@123';
+
+/** Minimum password length accepted by the sign-in form. */
+const MIN_PASSWORD_LENGTH = 6;
+
+const INVALID_EMAIL_MESSAGE = 'Enter a valid email address';
+
+/**
+ * Validates the sign-in form.
+ *
+ * @param {{email: string, password: string}} form - Current form values.
+ * @returns {Record<string, string>} Error messages keyed by field; empty when valid.
+ */
+function validateLogin(form) {
+  const errors = {};
+  if (!form.email.trim()) {
+    errors.email = 'Email is required';
+  } else if (!isValidEmail(form.email)) {
+    errors.email = INVALID_EMAIL_MESSAGE;
+  }
+  if (!form.password) {
+    errors.password = 'Password is required';
+  } else if (form.password.length < MIN_PASSWORD_LENGTH) {
+    errors.password = `Password must be at least ${MIN_PASSWORD_LENGTH} characters`;
+  }
+  return errors;
+}
+
+/**
+ * "Forgot password" screen: collects an email and requests reset instructions.
+ *
+ * @param {object} props
+ * @param {string} props.initialEmail - Email pre-filled from the sign-in form.
+ * @param {() => void} props.onBack - Returns to the sign-in form.
+ */
+function ForgotPasswordForm({ initialEmail, onBack }) {
+  const [email, setEmail] = useState(initialEmail);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setMessage('');
+    if (!email.trim() || !isValidEmail(email)) {
+      setError(INVALID_EMAIL_MESSAGE);
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await requestPasswordReset(email);
+      setMessage(res.message);
+    } catch (err) {
+      setError(err.message || 'Could not process request.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <>
+      <AuthBackButton onClick={onBack}>Back to Sign In</AuthBackButton>
+
+      <AuthHeading
+        title="Reset your password"
+        subtitle="Enter your account email and we'll send password reset instructions."
+      />
+
+      {message && (
+        <div
+          role="status"
+          className="mb-5 flex items-start gap-2.5 rounded-xl border border-success-200 bg-success-50 p-3.5 text-sm text-success-600"
+        >
+          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{message}</span>
+        </div>
+      )}
+
+      <AuthError>{error}</AuthError>
+
+      <form onSubmit={handleSubmit} className="space-y-5" noValidate>
+        <AuthField
+          id="reset-email"
+          label="Email address"
+          icon={Mail}
+          type="email"
+          placeholder="you@example.com"
+          value={email}
+          onChange={(e) => {
+            setEmail(e.target.value);
+            setError('');
+          }}
+        />
+
+        <AuthSubmitButton loading={loading} loadingLabel="Sending reset link…">
+          Send Reset Link
+        </AuthSubmitButton>
+      </form>
+    </>
+  );
+}
+
+/**
+ * Sign-in page with demo-account quick fill, "remember me" and a
+ * forgot-password flow. Redirects to the user's role home on success.
+ */
 export default function Login() {
   const navigate = useNavigate();
   const { login } = useAuth();
 
   const [form, setForm] = useState({ email: '', password: '' });
-  const [showPass, setShowPass] = useState(false);
   const [remember, setRemember] = useState(true);
   const [errors, setErrors] = useState({});
   const [apiError, setApiError] = useState('');
   const [loading, setLoading] = useState(false);
-
-  /* ── Forgot password state ── */
   const [forgotMode, setForgotMode] = useState(false);
-  const [resetEmail, setResetEmail] = useState('');
-  const [resetError, setResetError] = useState('');
-  const [resetMessage, setResetMessage] = useState('');
-  const [resetLoading, setResetLoading] = useState(false);
 
-  /* ── Validation ── */
-  const validate = () => {
-    const errs = {};
-    if (!form.email.trim()) {
-      errs.email = 'Email is required';
-    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) {
-      errs.email = 'Enter a valid email address';
-    }
-    if (!form.password) {
-      errs.password = 'Password is required';
-    } else if (form.password.length < 6) {
-      errs.password = 'Password must be at least 6 characters';
-    }
-    setErrors(errs);
-    return Object.keys(errs).length === 0;
-  };
-
-  /* ── Submit ── */
   const handleSubmit = async (e) => {
     e.preventDefault();
     setApiError('');
-    if (!validate()) return;
+
+    const validationErrors = validateLogin(form);
+    setErrors(validationErrors);
+    if (hasErrors(validationErrors)) return;
 
     setLoading(true);
     try {
@@ -64,120 +158,28 @@ export default function Login() {
     }
   };
 
-  /* ── Forgot Password Submit ── */
-  const handleResetSubmit = async (e) => {
-    e.preventDefault();
-    setResetError('');
-    setResetMessage('');
-    if (!resetEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resetEmail)) {
-      setResetError('Enter a valid email address');
-      return;
-    }
-    setResetLoading(true);
-    try {
-      const res = await requestPasswordReset(resetEmail);
-      setResetMessage(res.message);
-    } catch (err) {
-      setResetError(err.message || 'Could not process request.');
-    } finally {
-      setResetLoading(false);
-    }
-  };
-
-  const onChange = (field) => (e) => {
-    setForm((p) => ({ ...p, [field]: e.target.value }));
-    if (errors[field]) setErrors((p) => ({ ...p, [field]: '' }));
+  const handleFieldChange = (field) => (e) => {
+    setForm((prev) => ({ ...prev, [field]: e.target.value }));
+    if (errors[field]) setErrors((prev) => ({ ...prev, [field]: '' }));
     if (apiError) setApiError('');
   };
 
   const fillDemo = (email) => {
-    setForm({ email, password: 'DemoPass@123' });
+    setForm({ email, password: DEMO_PASSWORD });
     setErrors({});
     setApiError('');
   };
 
   if (forgotMode) {
-    return (
-      <>
-        <button
-          type="button"
-          onClick={() => {
-            setForgotMode(false);
-            setResetError('');
-            setResetMessage('');
-          }}
-          className="mb-4 inline-flex items-center gap-1.5 text-sm font-medium text-gray-500 hover:text-navy-700 transition-colors"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Back to Sign In
-        </button>
-
-        <div className="mb-8">
-          <h2 className="text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">
-            Reset your password
-          </h2>
-          <p className="mt-2 text-sm text-gray-500">
-            Enter your account email and we&apos;ll send password reset instructions.
-          </p>
-        </div>
-
-        {resetMessage && (
-          <div className="mb-5 flex items-start gap-2.5 rounded-xl border border-success-200 bg-success-50 p-3.5 text-sm text-success-600">
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{resetMessage}</span>
-          </div>
-        )}
-
-        {resetError && (
-          <div className="mb-4 rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-600">
-            {resetError}
-          </div>
-        )}
-
-        <form onSubmit={handleResetSubmit} className="space-y-5" noValidate>
-          <div>
-            <label htmlFor="reset-email" className="mb-1.5 block text-sm font-medium text-gray-700">
-              Email address
-            </label>
-            <div className="relative">
-              <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-              <input
-                id="reset-email"
-                type="email"
-                placeholder="you@example.com"
-                value={resetEmail}
-                onChange={(e) => {
-                  setResetEmail(e.target.value);
-                  setResetError('');
-                }}
-                className="w-full rounded-xl border border-gray-300 bg-white py-3 pl-10 pr-4 text-sm outline-none transition-colors placeholder:text-gray-400 hover:border-gray-400 focus:ring-2 focus:ring-navy-200"
-              />
-            </div>
-          </div>
-
-          <button
-            type="submit"
-            disabled={resetLoading}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-navy-700 py-3 text-sm font-semibold text-white transition-all hover:bg-navy-800 disabled:opacity-60"
-          >
-            {resetLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Send Reset Link'}
-          </button>
-        </form>
-      </>
-    );
+    return <ForgotPasswordForm initialEmail={form.email} onBack={() => setForgotMode(false)} />;
   }
 
   return (
     <>
-      {/* Header */}
-      <div className="mb-8">
-        <h2 className="text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">
-          Welcome back
-        </h2>
-        <p className="mt-2 text-sm text-gray-500">
-          Sign in to your OfferTrust account to continue.
-        </p>
-      </div>
+      <AuthHeading
+        title="Welcome back"
+        subtitle="Sign in to your OfferTrust account to continue."
+      />
 
       {/* Demo credentials quick-fill */}
       <div className="mb-6 rounded-xl border border-accent-200 bg-accent-50/60 p-4">
@@ -185,85 +187,50 @@ export default function Login() {
           <p className="text-xs font-semibold uppercase tracking-wide text-accent-700">
             Demo Accounts (Click to fill)
           </p>
-          <span className="text-[11px] font-medium text-accent-600">Pass: DemoPass@123</span>
+          <span className="text-[11px] font-medium text-accent-600">Pass: {DEMO_PASSWORD}</span>
         </div>
         <div className="grid grid-cols-2 gap-2">
-          {DEMO_ACCOUNTS.map((acc) => (
+          {DEMO_ACCOUNTS.map((account) => (
             <button
-              key={acc.email}
+              key={account.email}
               type="button"
-              onClick={() => fillDemo(acc.email)}
+              onClick={() => fillDemo(account.email)}
               className="rounded-lg border border-accent-200 bg-white/80 px-2.5 py-1.5 text-left text-xs transition-colors hover:border-navy-300 hover:bg-white"
             >
-              <span className="block font-semibold text-navy-900">{acc.role}</span>
-              <span className="block truncate text-[11px] text-gray-500">{acc.email}</span>
+              <span className="block font-semibold text-navy-900">{account.role}</span>
+              <span className="block truncate text-[11px] text-gray-500">{account.email}</span>
             </button>
           ))}
         </div>
       </div>
 
-      {/* API error */}
-      {apiError && (
-        <div className="mb-4 rounded-xl border border-danger-200 bg-danger-50 p-3 text-sm text-danger-600">
-          {apiError}
-        </div>
-      )}
+      <AuthError>{apiError}</AuthError>
 
       <form onSubmit={handleSubmit} className="space-y-5" noValidate>
-        {/* Email */}
-        <div>
-          <label htmlFor="email" className="mb-1.5 block text-sm font-medium text-gray-700">
-            Email address
-          </label>
-          <div className="relative">
-            <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-            <input
-              id="email"
-              type="email"
-              autoComplete="email"
-              placeholder="you@example.com"
-              value={form.email}
-              onChange={onChange('email')}
-              className={`w-full rounded-xl border bg-white py-3 pl-10 pr-4 text-sm outline-none transition-colors placeholder:text-gray-400 focus:ring-2 focus:ring-navy-200 ${
-                errors.email ? 'border-danger-400 focus:ring-danger-200' : 'border-gray-300 hover:border-gray-400'
-              }`}
-            />
-          </div>
-          {errors.email && <p className="mt-1.5 text-xs text-danger-500">{errors.email}</p>}
-        </div>
+        <AuthField
+          id="email"
+          label="Email address"
+          icon={Mail}
+          type="email"
+          autoComplete="email"
+          placeholder="you@example.com"
+          value={form.email}
+          onChange={handleFieldChange('email')}
+          error={errors.email}
+        />
 
-        {/* Password */}
-        <div>
-          <label htmlFor="password" className="mb-1.5 block text-sm font-medium text-gray-700">
-            Password
-          </label>
-          <div className="relative">
-            <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-            <input
-              id="password"
-              type={showPass ? 'text' : 'password'}
-              autoComplete="current-password"
-              placeholder="••••••••"
-              value={form.password}
-              onChange={onChange('password')}
-              className={`w-full rounded-xl border bg-white py-3 pl-10 pr-11 text-sm outline-none transition-colors placeholder:text-gray-400 focus:ring-2 focus:ring-navy-200 ${
-                errors.password ? 'border-danger-400 focus:ring-danger-200' : 'border-gray-300 hover:border-gray-400'
-              }`}
-            />
-            <button
-              type="button"
-              onClick={() => setShowPass(!showPass)}
-              aria-label={showPass ? 'Hide password' : 'Show password'}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-              tabIndex={-1}
-            >
-              {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-            </button>
-          </div>
-          {errors.password && <p className="mt-1.5 text-xs text-danger-500">{errors.password}</p>}
-        </div>
+        <AuthField
+          id="password"
+          label="Password"
+          icon={Lock}
+          type="password"
+          autoComplete="current-password"
+          placeholder="••••••••"
+          value={form.password}
+          onChange={handleFieldChange('password')}
+          error={errors.password}
+        />
 
-        {/* Remember + Forgot */}
         <div className="flex items-center justify-between">
           <label className="flex items-center gap-2 text-sm text-gray-600 cursor-pointer select-none">
             <input
@@ -276,34 +243,18 @@ export default function Login() {
           </label>
           <button
             type="button"
-            onClick={() => {
-              setResetEmail(form.email);
-              setForgotMode(true);
-            }}
+            onClick={() => setForgotMode(true)}
             className="text-sm font-medium text-navy-600 hover:text-navy-800 transition-colors"
           >
             Forgot password?
           </button>
         </div>
 
-        {/* Submit */}
-        <button
-          type="submit"
-          disabled={loading}
-          className="group flex w-full items-center justify-center gap-2 rounded-xl bg-navy-700 py-3 text-sm font-semibold text-white transition-all hover:bg-navy-800 disabled:opacity-60 disabled:cursor-not-allowed"
-        >
-          {loading ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <>
-              Sign In
-              <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
-            </>
-          )}
-        </button>
+        <AuthSubmitButton loading={loading} loadingLabel="Signing in…" showArrow>
+          Sign In
+        </AuthSubmitButton>
       </form>
 
-      {/* Register link */}
       <p className="mt-8 text-center text-sm text-gray-500">
         Don&apos;t have an account?{' '}
         <Link to="/register" className="font-semibold text-navy-600 hover:text-navy-800 transition-colors">

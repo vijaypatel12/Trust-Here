@@ -1,6 +1,9 @@
+"""Offer document model and its append-only verification history."""
+
 import uuid
 from datetime import date
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     CheckConstraint,
@@ -16,6 +19,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
+
+if TYPE_CHECKING:
+    from app.models.consent import ConsentRequest
+    from app.models.identity import Company, User
 
 OFFER_STATUSES = ("Offered", "Accepted", "Declined", "Withdrawn", "Joined")
 VERIFICATION_STATUSES = (

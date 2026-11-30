@@ -1,24 +1,68 @@
 import { useState } from 'react';
-import { ShieldCheck, Bell, Lock, CheckCircle2 } from 'lucide-react';
+import { ShieldCheck, Bell, Lock } from 'lucide-react';
 import Card from '../../components/Card';
 import Badge from '../../components/Badge';
 import Button from '../../components/Button';
+import IconCardHeader from '../../components/common/IconCardHeader';
+import PageHeader from '../../components/common/PageHeader';
+import SuccessBanner from '../../components/common/SuccessBanner';
+import ToggleSetting from '../../components/common/ToggleSetting';
+import useTimedMessage from '../../components/common/useTimedMessage';
 import { useAdmin } from '../../context/AdminContext';
 
+/** Bounds and step for the AI fraud escalation threshold slider (percent). */
+const FRAUD_THRESHOLD = Object.freeze({ min: 40, max: 90, step: 5 });
+
+const RETENTION_OPTIONS = [
+  { days: 180, label: '180 Days' },
+  { days: 365, label: '365 Days (Recommended)' },
+  { days: 730, label: '730 Days (2 Years)' },
+];
+
+const SETTING_PANEL_CLASS = 'rounded-xl border border-gray-100 bg-gray-50 p-4';
+
+/**
+ * Read-only row describing a safeguard that is always enforced.
+ *
+ * @param {object} props
+ * @param {string} props.title - Safeguard name.
+ * @param {string} props.description - What the safeguard guarantees.
+ */
+function EnforcedSafeguard({ title, description }) {
+  return (
+    <div className={`flex items-start justify-between gap-4 ${SETTING_PANEL_CLASS}`}>
+      <div>
+        <div className="flex items-center gap-2">
+          <p className="text-sm font-semibold text-navy-900">{title}</p>
+          <Badge color="success" size="sm">
+            <Lock className="h-3 w-3" /> Enforced
+          </Badge>
+        </div>
+        <p className="mt-1 text-xs text-gray-500">{description}</p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Admin governance settings: enforced safeguards, AI escalation threshold,
+ * alert preferences and audit retention.
+ */
 export default function AdminSettings() {
   const { settings, updateSettings } = useAdmin();
   const [form, setForm] = useState(settings);
   const [saving, setSaving] = useState(false);
-  const [savedMsg, setSavedMsg] = useState('');
+  const [savedMsg, showSavedMsg, clearSavedMsg] = useTimedMessage();
+
+  const setField = (field) => (value) => setForm((prev) => ({ ...prev, [field]: value }));
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setSaving(true);
-    setSavedMsg('');
+    clearSavedMsg();
     try {
       await updateSettings(form);
-      setSavedMsg('Platform governance settings updated and logged in Audit Logs.');
-      setTimeout(() => setSavedMsg(''), 3500);
+      showSavedMsg('Platform governance settings updated and logged in Audit Logs.');
     } finally {
       setSaving(false);
     }
@@ -26,71 +70,35 @@ export default function AdminSettings() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-navy-900">Admin Governance Settings</h1>
-        <p className="mt-1 text-sm text-gray-500">
-          Configure OfferTrust AI detection thresholds, evidence-first blacklisting safeguards, and audit preferences.
-        </p>
-      </div>
+      <PageHeader
+        title="Admin Governance Settings"
+        description="Configure OfferTrust AI detection thresholds, evidence-first blacklisting safeguards, and audit preferences."
+      />
 
-      {savedMsg && (
-        <div className="flex items-center gap-2 rounded-xl border border-success-200 bg-success-50 px-4 py-3 text-sm font-medium text-success-600">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          {savedMsg}
-        </div>
-      )}
+      <SuccessBanner>{savedMsg}</SuccessBanner>
 
       <form onSubmit={handleSubmit} className="grid gap-6 lg:grid-cols-2">
-        {/* Non-Bypassable Safeguards */}
+        {/* Non-bypassable safeguards */}
         <Card>
-          <Card.Header>
-            <div className="flex items-center gap-2.5">
-              <div className="rounded-xl bg-navy-50 p-2 text-navy-700">
-                <ShieldCheck className="h-5 w-5" />
-              </div>
-              <div>
-                <Card.Title>Trust &amp; Due-Process Safeguards</Card.Title>
-                <Card.Description>Mandatory controls protecting fairness &amp; verification</Card.Description>
-              </div>
-            </div>
-          </Card.Header>
+          <IconCardHeader
+            icon={ShieldCheck}
+            title="Trust & Due-Process Safeguards"
+            description="Mandatory controls protecting fairness & verification"
+          />
 
           <div className="space-y-4">
-            <div className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4">
-              <div>
-                <div className="flex items-center gap-2">
-                  <p className="text-sm font-semibold text-navy-900">
-                    Require Verified Evidence Before Blacklisting
-                  </p>
-                  <Badge color="success" size="sm">
-                    <Lock className="h-3 w-3" /> Enforced
-                  </Badge>
-                </div>
-                <p className="mt-1 text-xs text-gray-500">
-                  Prevents any candidate, HR professional, or company from being blacklisted based solely on an allegation.
-                </p>
-              </div>
-            </div>
+            <EnforcedSafeguard
+              title="Require Verified Evidence Before Blacklisting"
+              description="Prevents any candidate, HR professional, or company from being blacklisted based solely on an allegation."
+            />
+            <EnforcedSafeguard
+              title="Manual Admin Approval for Companies"
+              description="Newly registered companies remain Pending Approval until an Admin validates CIN and domain proof."
+            />
 
-            <div className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4">
-              <div>
-                <div className="flex items-center gap-2">
-                  <p className="text-sm font-semibold text-navy-900">
-                    Manual Admin Approval for Companies
-                  </p>
-                  <Badge color="success" size="sm">
-                    <Lock className="h-3 w-3" /> Enforced
-                  </Badge>
-                </div>
-                <p className="mt-1 text-xs text-gray-500">
-                  Newly registered companies remain Pending Approval until an Admin validates CIN and domain proof.
-                </p>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-gray-100 bg-gray-50 p-4">
+            <div className={SETTING_PANEL_CLASS}>
               <div className="flex items-center justify-between">
-                <label className="text-sm font-semibold text-navy-900">
+                <label htmlFor="ai-fraud-threshold" className="text-sm font-semibold text-navy-900">
                   AI Fraud Escalation Threshold (%)
                 </label>
                 <span className="font-mono text-sm font-bold text-navy-700">
@@ -101,126 +109,73 @@ export default function AdminSettings() {
                 Offers scoring below this trust threshold automatically route to Verification Requests.
               </p>
               <input
+                id="ai-fraud-threshold"
                 type="range"
-                min={40}
-                max={90}
-                step={5}
+                min={FRAUD_THRESHOLD.min}
+                max={FRAUD_THRESHOLD.max}
+                step={FRAUD_THRESHOLD.step}
                 value={form.aiFraudThreshold}
-                onChange={(e) =>
-                  setForm((p) => ({ ...p, aiFraudThreshold: Number(e.target.value) }))
-                }
+                onChange={(e) => setField('aiFraudThreshold')(Number(e.target.value))}
                 className="mt-3 w-full accent-navy-700"
               />
             </div>
 
-            <label className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4 cursor-pointer">
-              <div>
-                <p className="text-sm font-semibold text-navy-900">
-                  Auto-Flag Lookalike Recruitment Domains
-                </p>
-                <p className="text-xs text-gray-500">
-                  Automatically open a Verification/Fraud flag when uploaded offer sender domains resemble verified brands.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={form.autoFlagLookalikeDomains}
-                onChange={(e) =>
-                  setForm((p) => ({ ...p, autoFlagLookalikeDomains: e.target.checked }))
-                }
-                className="mt-1 h-4 w-4 rounded border-gray-300 text-navy-600"
-              />
-            </label>
+            <ToggleSetting
+              title="Auto-Flag Lookalike Recruitment Domains"
+              description="Automatically open a Verification/Fraud flag when uploaded offer sender domains resemble verified brands."
+              checked={form.autoFlagLookalikeDomains}
+              onChange={setField('autoFlagLookalikeDomains')}
+            />
           </div>
         </Card>
 
-        {/* Notifications & Retention */}
+        {/* Notifications & retention */}
         <Card className="flex flex-col justify-between">
           <div>
-            <Card.Header>
-              <div className="flex items-center gap-2.5">
-                <div className="rounded-xl bg-navy-50 p-2 text-navy-700">
-                  <Bell className="h-5 w-5" />
-                </div>
-                <div>
-                  <Card.Title>Alerts &amp; Audit Retention</Card.Title>
-                  <Card.Description>Configure real-time governance notifications</Card.Description>
-                </div>
-              </div>
-            </Card.Header>
+            <IconCardHeader
+              icon={Bell}
+              title="Alerts & Audit Retention"
+              description="Configure real-time governance notifications"
+            />
 
             <div className="space-y-4">
-              <label className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4 cursor-pointer">
-                <div>
-                  <p className="text-sm font-semibold text-navy-900">
-                    High-Severity Fraud Alerts
-                  </p>
-                  <p className="text-xs text-gray-500">
-                    Notify admin desk immediately when payment demands or forged CINs are detected.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={form.notifyHighRiskFraud}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, notifyHighRiskFraud: e.target.checked }))
-                  }
-                  className="mt-1 h-4 w-4 rounded border-gray-300 text-navy-600"
-                />
-              </label>
+              <ToggleSetting
+                title="High-Severity Fraud Alerts"
+                description="Notify admin desk immediately when payment demands or forged CINs are detected."
+                checked={form.notifyHighRiskFraud}
+                onChange={setField('notifyHighRiskFraud')}
+              />
+              <ToggleSetting
+                title="New Company Verification Alerts"
+                description="Notify when organizations submit CIN/domain documents for onboarding approval."
+                checked={form.notifyCompanyRegistrations}
+                onChange={setField('notifyCompanyRegistrations')}
+              />
+              <ToggleSetting
+                title="Blacklist Appeal Submissions"
+                description="Alert admin reviewers whenever a blacklisted entity files an appeal with documentation."
+                checked={form.notifyBlacklistAppeals}
+                onChange={setField('notifyBlacklistAppeals')}
+              />
 
-              <label className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4 cursor-pointer">
-                <div>
-                  <p className="text-sm font-semibold text-navy-900">
-                    New Company Verification Alerts
-                  </p>
-                  <p className="text-xs text-gray-500">
-                    Notify when organizations submit CIN/domain documents for onboarding approval.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={form.notifyCompanyRegistrations}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, notifyCompanyRegistrations: e.target.checked }))
-                  }
-                  className="mt-1 h-4 w-4 rounded border-gray-300 text-navy-600"
-                />
-              </label>
-
-              <label className="flex items-start justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4 cursor-pointer">
-                <div>
-                  <p className="text-sm font-semibold text-navy-900">
-                    Blacklist Appeal Submissions
-                  </p>
-                  <p className="text-xs text-gray-500">
-                    Alert admin reviewers whenever a blacklisted entity files an appeal with documentation.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={form.notifyBlacklistAppeals}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, notifyBlacklistAppeals: e.target.checked }))
-                  }
-                  className="mt-1 h-4 w-4 rounded border-gray-300 text-navy-600"
-                />
-              </label>
-
-              <div className="rounded-xl border border-gray-100 bg-gray-50 p-4">
-                <label className="mb-1 block text-sm font-semibold text-navy-900">
+              <div className={SETTING_PANEL_CLASS}>
+                <label
+                  htmlFor="audit-retention"
+                  className="mb-1 block text-sm font-semibold text-navy-900"
+                >
                   Audit Log Retention Period
                 </label>
                 <select
+                  id="audit-retention"
                   value={form.auditRetentionDays}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, auditRetentionDays: Number(e.target.value) }))
-                  }
+                  onChange={(e) => setField('auditRetentionDays')(Number(e.target.value))}
                   className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-3.5 py-2 text-sm outline-none focus:border-navy-400"
                 >
-                  <option value={180}>180 Days</option>
-                  <option value={365}>365 Days (Recommended)</option>
-                  <option value={730}>730 Days (2 Years)</option>
+                  {RETENTION_OPTIONS.map(({ days, label }) => (
+                    <option key={days} value={days}>
+                      {label}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>

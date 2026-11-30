@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import {
   Fingerprint,
   Copy,
@@ -10,26 +9,54 @@ import {
 } from 'lucide-react';
 import Card from '../Card';
 import Badge from '../Badge';
+import useTimedMessage from '../common/useTimedMessage';
+import { MATCH_STATUS, MATCH_STATUS_COLORS } from './duplicateDetection';
 
-const matchBadgeColor = {
-  'No Match Found': 'success',
-  'Exact Hash Duplicate': 'danger',
-  'Suspected Template Clone': 'danger',
-  'Pending Backend Scan': 'warning',
-};
+/** How long the "Copied" confirmation stays on the copy button, in milliseconds. */
+const COPIED_FEEDBACK_MS = 2000;
 
+/**
+ * Icon summarising a duplicate match status: success, pending or alert.
+ *
+ * @param {object} props
+ * @param {string} props.matchStatus - One of the `MATCH_STATUS` values.
+ */
+function MatchStatusIcon({ matchStatus }) {
+  if (matchStatus === MATCH_STATUS.NO_MATCH) {
+    return <CheckCircle2 className="h-4 w-4 text-success-600 shrink-0" />;
+  }
+  if (matchStatus === MATCH_STATUS.PENDING_SCAN) {
+    return <Clock className="h-4 w-4 text-warning-600 shrink-0" />;
+  }
+  return <AlertTriangle className="h-4 w-4 text-danger-600 shrink-0" />;
+}
+
+/**
+ * Card presenting the duplicate-detection result for an offer document:
+ * its SHA-256 hash (copyable), match status, matching document reference and
+ * any suspicious indicators. Renders nothing without a result.
+ *
+ * @param {object} props
+ * @param {object} [props.duplicateDetection] - Detection result.
+ * @param {string} [props.duplicateDetection.documentHash] - SHA-256 digest of the document.
+ * @param {string} [props.duplicateDetection.matchStatus] - One of the `MATCH_STATUS` values.
+ * @param {string|null} [props.duplicateDetection.matchingDocumentRef] - Reference of the matched document, if any.
+ * @param {string[]} [props.duplicateDetection.suspiciousIndicators] - Human-readable tampering signals.
+ * @param {string} [props.title] - Card title.
+ * @param {string} [props.subtitle] - Card description.
+ */
 export default function DuplicateDetectionPanel({
   duplicateDetection,
   title = 'Duplicate Detection Result',
   subtitle = 'Cryptographic document hash and registry cross-reference checks',
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copiedMsg, showCopiedMsg, clearCopiedMsg] = useTimedMessage(COPIED_FEEDBACK_MS);
 
   if (!duplicateDetection) return null;
 
   const {
     documentHash = 'Pending SHA-256 computation',
-    matchStatus = 'Pending Backend Scan',
+    matchStatus = MATCH_STATUS.PENDING_SCAN,
     matchingDocumentRef = null,
     suspiciousIndicators = [],
   } = duplicateDetection;
@@ -37,10 +64,9 @@ export default function DuplicateDetectionPanel({
   const handleCopyHash = async () => {
     try {
       await navigator.clipboard.writeText(documentHash);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      showCopiedMsg('Copied');
     } catch {
-      setCopied(false);
+      clearCopiedMsg();
     }
   };
 
@@ -56,13 +82,13 @@ export default function DuplicateDetectionPanel({
             <Card.Description>{subtitle}</Card.Description>
           </div>
         </div>
-        <Badge color={matchBadgeColor[matchStatus] || 'gray'} dot size="sm">
+        <Badge color={MATCH_STATUS_COLORS[matchStatus] || 'gray'} dot size="sm">
           {matchStatus}
         </Badge>
       </Card.Header>
 
       <div className="space-y-4">
-        {/* Document Hash */}
+        {/* Document hash */}
         <div className="rounded-xl border border-gray-200 bg-gray-50 p-3.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
@@ -73,10 +99,10 @@ export default function DuplicateDetectionPanel({
               onClick={handleCopyHash}
               className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-navy-700 border border-gray-200 hover:bg-gray-100"
             >
-              {copied ? (
+              {copiedMsg ? (
                 <>
                   <Check className="h-3 w-3 text-success-600" />
-                  Copied
+                  {copiedMsg}
                 </>
               ) : (
                 <>
@@ -86,25 +112,17 @@ export default function DuplicateDetectionPanel({
               )}
             </button>
           </div>
-          <p className="mt-1.5 break-all font-mono text-xs text-navy-900">
-            {documentHash}
-          </p>
+          <p className="mt-1.5 break-all font-mono text-xs text-navy-900">{documentHash}</p>
         </div>
 
-        {/* Duplicate Match Status + Matching Document Reference */}
+        {/* Match status + matching document reference */}
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="rounded-xl border border-gray-100 bg-gray-50/80 p-3.5">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
               Duplicate Match Status
             </p>
             <div className="mt-1.5 flex items-center gap-2">
-              {matchStatus === 'No Match Found' ? (
-                <CheckCircle2 className="h-4 w-4 text-success-600 shrink-0" />
-              ) : matchStatus === 'Pending Backend Scan' ? (
-                <Clock className="h-4 w-4 text-warning-600 shrink-0" />
-              ) : (
-                <AlertTriangle className="h-4 w-4 text-danger-600 shrink-0" />
-              )}
+              <MatchStatusIcon matchStatus={matchStatus} />
               <span className="text-sm font-semibold text-navy-900">{matchStatus}</span>
             </div>
           </div>
@@ -120,14 +138,14 @@ export default function DuplicateDetectionPanel({
           </div>
         </div>
 
-        {/* Suspicious Indicators */}
+        {/* Suspicious indicators */}
         <div>
           <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-gray-500">
             Suspicious Indicators ({suspiciousIndicators.length})
           </p>
           {suspiciousIndicators.length === 0 ? (
             <div className="rounded-xl border border-gray-100 bg-gray-50 px-4 py-3 text-xs text-gray-600">
-              {matchStatus === 'Pending Backend Scan'
+              {matchStatus === MATCH_STATUS.PENDING_SCAN
                 ? 'Backend duplicate & anomaly check is queued for Python Flask processing.'
                 : 'No suspicious duplicate or tampering indicators reported for this document.'}
             </div>

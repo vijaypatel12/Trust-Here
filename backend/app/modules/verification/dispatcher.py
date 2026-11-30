@@ -10,6 +10,11 @@ from app.models.audit import Notification
 from app.models.extraction import VerificationSubmission
 from app.models.identity import Company, HRProfile, User
 from app.models.offers import Offer, OfferVerification
+from app.security.rbac import ADMIN_ROLE
+
+# Review channels that route a submission to administrators / to the issuer.
+_ADMIN_CHANNELS = frozenset({"admin_queue", "dual_review"})
+_ISSUER_CHANNELS = frozenset({"company_issuer", "dual_review"})
 
 
 @runtime_checkable
@@ -36,6 +41,10 @@ class DatabaseVerificationDispatcher:
         offer: Offer,
         actor: User,
     ) -> list[uuid.UUID]:
+        """Notify every authorized reviewer and append a pending history row.
+
+        Nothing is committed here; the caller owns the transaction.
+        """
         recipient_ids = self._resolve_authorized_recipients(submission)
 
         for recipient_id in recipient_ids:
@@ -68,30 +77,30 @@ class DatabaseVerificationDispatcher:
     def _resolve_authorized_recipients(
         submission: VerificationSubmission,
     ) -> list[uuid.UUID]:
-        recipients: list[uuid.UUID] = []
-        seen: set[uuid.UUID] = set()
+        """Return the distinct users allowed to review the submission.
 
-        if submission.target_channel in {"admin_queue", "dual_review"}:
-            admin_ids = (
+        Active administrators come first, then the active members of the
+        claimed company when it is approved, depending on the target channel.
+        """
+        recipients: list[uuid.UUID] = []
+
+        if submission.target_channel in _ADMIN_CHANNELS:
+            recipients.extend(
                 db.session.execute(
                     db.select(User.id).where(
-                        User.role == "administrator",
+                        User.role == ADMIN_ROLE,
                         User.status == "active",
                     )
                 )
                 .scalars()
                 .all()
             )
-            for uid in admin_ids:
-                if uid not in seen:
-                    seen.add(uid)
-                    recipients.append(uid)
 
         if (
-            submission.target_channel in {"company_issuer", "dual_review"}
+            submission.target_channel in _ISSUER_CHANNELS
             and submission.claimed_company_id is not None
         ):
-            hr_ids = (
+            recipients.extend(
                 db.session.execute(
                     db.select(User.id)
                     .join(HRProfile, HRProfile.user_id == User.id)
@@ -106,9 +115,6 @@ class DatabaseVerificationDispatcher:
                 .scalars()
                 .all()
             )
-            for uid in hr_ids:
-                if uid not in seen:
-                    seen.add(uid)
-                    recipients.append(uid)
 
-        return recipients
+        # ``dict.fromkeys`` drops repeats while keeping first-seen order.
+        return list(dict.fromkeys(recipients))

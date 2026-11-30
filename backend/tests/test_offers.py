@@ -14,37 +14,16 @@ from pathlib import Path
 
 from app.extensions import db
 from app.models.audit import AuditLog
-from app.models.identity import User
 from app.models.offers import Offer, OfferVerification
+from tests.helpers import PDF_BYTES, bearer, register_candidate, set_role
 
 CAND = "candidate@example.com"
 OTHER = "other@example.com"
-PW = "StrongPassw0rd!"
-
-PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
 
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def register(client, email=CAND):
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": email,
-            "password": PW,
-            "role": "candidate",
-            "display_name": "Test Candidate",
-        },
-    )
-    assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["data"]["access_token"]
-
-
-def bearer(token):
-    return {"Authorization": f"Bearer {token}"}
-
-
 def upload(
     client,
     token,
@@ -54,6 +33,11 @@ def upload(
     content_type="application/pdf",
     fields=None,
 ):
+    """Post an upload and return the raw response.
+
+    ``fields`` replaces the default form fields, so validation tests can send
+    anything (including nothing) alongside the file.
+    """
     data = {"file": (io.BytesIO(content), filename, content_type)}
     data.update({"role_title": "Analyst"} if fields is None else fields)
     return client.post(
@@ -70,17 +54,11 @@ def upload_ok(client, token, **kwargs):
     return resp.get_json()["data"]
 
 
-def set_role(email, role):
-    user = db.session.execute(db.select(User).where(User.email == email)).scalar_one()
-    user.role = role
-    db.session.commit()
-
-
 # --------------------------------------------------------------------------- #
 # Upload: success path
 # --------------------------------------------------------------------------- #
 def test_upload_creates_offer_with_pending_verification(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(client, token)
     assert resp.status_code == 202, resp.get_json()
 
@@ -96,7 +74,7 @@ def test_upload_creates_offer_with_pending_verification(client):
 
 
 def test_upload_persists_metadata_and_initial_verification(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
 
     offer = db.session.get(Offer, offer_id)
@@ -118,14 +96,14 @@ def test_upload_persists_metadata_and_initial_verification(client):
 
 
 def test_upload_response_exposes_no_document_url_or_storage_key(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     data = upload_ok(client, token)
     assert "storage_key" not in data
     assert not any("url" in key.lower() for key in data)
 
 
 def test_upload_stores_document_outside_web_root(client, app):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
 
     offer = db.session.get(Offer, offer_id)
@@ -140,7 +118,7 @@ def test_upload_stores_document_outside_web_root(client, app):
 
 def test_upload_records_fields_the_client_is_not_allowed_to_trust(client):
     """Server derives everything; a client cannot set company or salary."""
-    token = register(client)
+    token = register_candidate(client, CAND)
     data = upload_ok(client, token)
     offer = db.session.get(Offer, data["id"])
     # Salary columns stay untouched on upload and company is never client-set.
@@ -150,7 +128,7 @@ def test_upload_records_fields_the_client_is_not_allowed_to_trust(client):
 
 
 def test_upload_accepts_optional_issued_on(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     data = upload_ok(client, token, fields={"role_title": "SDE", "issued_on": "2026-11-01"})
     assert data["role_title"] == "SDE"
     assert data["issued_on"] == "2026-11-01"
@@ -160,7 +138,7 @@ def test_upload_accepts_optional_issued_on(client):
 # Upload: file validation
 # --------------------------------------------------------------------------- #
 def test_upload_rejects_missing_file(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = client.post(
         "/api/v1/offers",
         data={"role_title": "Analyst"},
@@ -174,28 +152,28 @@ def test_upload_rejects_missing_file(client):
 
 
 def test_upload_rejects_non_pdf_extension(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(client, token, filename="offer.txt", content_type="text/plain")
     assert resp.status_code == 415
     assert resp.get_json()["error"]["code"] == "unsupported_file_type"
 
 
 def test_upload_rejects_wrong_mime_type(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(client, token, filename="offer.pdf", content_type="text/plain")
     assert resp.status_code == 415
     assert resp.get_json()["error"]["code"] == "unsupported_media_type"
 
 
 def test_upload_rejects_magic_byte_mismatch(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(client, token, content=b"this is not a pdf", filename="offer.pdf")
     assert resp.status_code == 415
     assert resp.get_json()["error"]["code"] == "unsupported_file_type"
 
 
 def test_upload_rejects_empty_file(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(client, token, content=b"")
     assert resp.status_code == 422
     assert resp.get_json()["error"]["code"] == "validation_error"
@@ -203,14 +181,14 @@ def test_upload_rejects_empty_file(client):
 
 def test_upload_rejects_oversize_file(client, app, monkeypatch):
     monkeypatch.setitem(app.config, "MAX_UPLOAD_BYTES", 64)
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(client, token, content=b"%PDF-" + b"A" * 500)
     assert resp.status_code == 413
     assert resp.get_json()["error"]["code"] == "payload_too_large"
 
 
 def test_upload_rejects_client_supplied_company_and_salary(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(
         client,
         token,
@@ -229,7 +207,7 @@ def test_upload_rejects_client_supplied_company_and_salary(client):
 
 
 def test_upload_rejects_missing_role_title(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = upload(client, token, fields={})
     assert resp.status_code == 422
     assert "role_title" in resp.get_json()["error"]["details"]
@@ -245,7 +223,7 @@ def test_upload_requires_authentication(client):
 
 
 def test_upload_forbidden_for_non_candidate(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     set_role(CAND, "administrator")
     resp = upload(client, token)
     assert resp.status_code == 403
@@ -256,7 +234,7 @@ def test_upload_forbidden_for_non_candidate(client):
 # Upload: audit
 # --------------------------------------------------------------------------- #
 def test_upload_writes_allow_audit(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
     row = db.session.execute(
         db.select(AuditLog).where(AuditLog.action == "offer.upload")
@@ -266,7 +244,7 @@ def test_upload_writes_allow_audit(client):
 
 
 def test_rejected_upload_writes_deny_audit(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     upload(client, token, filename="offer.txt", content_type="text/plain")
     row = db.session.execute(
         db.select(AuditLog).where(AuditLog.action == "offer.upload")
@@ -278,9 +256,9 @@ def test_rejected_upload_writes_deny_audit(client):
 # List (owner scoped)
 # --------------------------------------------------------------------------- #
 def test_list_returns_only_own_offers(client):
-    owner = register(client, CAND)
+    owner = register_candidate(client, CAND)
     upload_ok(client, owner)
-    other = register(client, OTHER)
+    other = register_candidate(client, OTHER)
     upload_ok(client, other, fields={"role_title": "Designer"})
 
     resp = client.get("/api/v1/offers", headers=bearer(owner))
@@ -292,7 +270,7 @@ def test_list_returns_only_own_offers(client):
 
 
 def test_list_filters_by_status(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
     client.patch(
         f"/api/v1/offers/{offer_id}",
@@ -307,7 +285,7 @@ def test_list_filters_by_status(client):
 
 
 def test_list_rejects_unknown_status_filter(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     resp = client.get("/api/v1/offers?status=Bogus", headers=bearer(token))
     assert resp.status_code == 422
     assert resp.get_json()["error"]["code"] == "validation_error"
@@ -321,7 +299,7 @@ def test_list_requires_authentication(client):
 # Detail + status tracking
 # --------------------------------------------------------------------------- #
 def test_detail_returns_own_offer_with_status_history(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
     resp = client.get(f"/api/v1/offers/{offer_id}", headers=bearer(token))
     assert resp.status_code == 200
@@ -332,16 +310,16 @@ def test_detail_returns_own_offer_with_status_history(client):
 
 
 def test_detail_hides_other_candidates_offer(client):
-    owner = register(client, CAND)
+    owner = register_candidate(client, CAND)
     offer_id = upload_ok(client, owner)["id"]
-    intruder = register(client, OTHER)
+    intruder = register_candidate(client, OTHER)
     resp = client.get(f"/api/v1/offers/{offer_id}", headers=bearer(intruder))
     assert resp.status_code == 404
     assert resp.get_json()["error"]["code"] == "not_found"
 
 
 def test_owner_can_update_status_and_it_is_audited(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
     resp = client.patch(
         f"/api/v1/offers/{offer_id}",
@@ -359,7 +337,7 @@ def test_owner_can_update_status_and_it_is_audited(client):
 
 
 def test_status_update_rejects_system_status(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
     resp = client.patch(
         f"/api/v1/offers/{offer_id}", headers=bearer(token), json={"status": "Joined"}
@@ -369,7 +347,7 @@ def test_status_update_rejects_system_status(client):
 
 
 def test_status_update_rejects_client_supplied_company_or_salary(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
     resp = client.patch(
         f"/api/v1/offers/{offer_id}",
@@ -381,9 +359,9 @@ def test_status_update_rejects_client_supplied_company_or_salary(client):
 
 
 def test_non_owner_cannot_update_status(client):
-    owner = register(client, CAND)
+    owner = register_candidate(client, CAND)
     offer_id = upload_ok(client, owner)["id"]
-    intruder = register(client, OTHER)
+    intruder = register_candidate(client, OTHER)
     resp = client.patch(
         f"/api/v1/offers/{offer_id}",
         headers=bearer(intruder),
@@ -396,7 +374,7 @@ def test_non_owner_cannot_update_status(client):
 # Document download
 # --------------------------------------------------------------------------- #
 def test_owner_can_download_document_and_it_is_audited(client):
-    token = register(client)
+    token = register_candidate(client, CAND)
     offer_id = upload_ok(client, token)["id"]
     resp = client.get(f"/api/v1/offers/{offer_id}/document", headers=bearer(token))
     assert resp.status_code == 200
@@ -412,9 +390,9 @@ def test_owner_can_download_document_and_it_is_audited(client):
 
 
 def test_non_owner_download_is_denied_and_audited(client):
-    owner = register(client, CAND)
+    owner = register_candidate(client, CAND)
     offer_id = upload_ok(client, owner)["id"]
-    intruder = register(client, OTHER)
+    intruder = register_candidate(client, OTHER)
     resp = client.get(f"/api/v1/offers/{offer_id}/document", headers=bearer(intruder))
     assert resp.status_code == 404
     row = db.session.execute(
@@ -424,6 +402,6 @@ def test_non_owner_download_is_denied_and_audited(client):
 
 
 def test_download_requires_authentication(client):
-    owner = register(client, CAND)
+    owner = register_candidate(client, CAND)
     offer_id = upload_ok(client, owner)["id"]
     assert client.get(f"/api/v1/offers/{offer_id}/document").status_code == 401

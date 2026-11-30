@@ -1,11 +1,17 @@
-"""Unit and API tests for the Recruitment Scam Alert analyzer."""
+"""Unit and API tests for the Recruitment Scam Alert analyzer.
+
+The analyzer tests are pure: they check which rule signals fire for a scam-style
+message versus a genuine offer, and that the wording stays an *alert* (it never
+declares a message to be a scam). The API test covers authentication and the
+response contract of ``POST /api/scam-alert/analyze``.
+"""
 
 from __future__ import annotations
 
 from app.services.scam_alert import analyze_text
+from tests.helpers import bearer, register_candidate
 
 CAND = "scam_cand@example.com"
-PW = "StrongPassw0rd!"
 
 
 def test_scam_message_triggers_high_risk_signals_with_alert_wording():
@@ -58,20 +64,11 @@ def test_scam_alert_api_requires_jwt_and_returns_analysis(client):
     unauth = client.post("/api/scam-alert/analyze", json={"text": "Pay registration fee"})
     assert unauth.status_code == 401
 
-    reg = client.post(
-        "/api/v1/auth/register",
-        json={
-            "email": CAND,
-            "password": PW,
-            "role": "candidate",
-            "display_name": "Candidate",
-        },
-    )
-    token = reg.get_json()["data"]["access_token"]
+    token = register_candidate(client, CAND, display_name="Candidate")
 
     resp = client.post(
         "/api/scam-alert/analyze",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=bearer(token),
         json={"text": "Pay security deposit of Rs. 3000 within 24 hours to hr@yahoo.com"},
     )
     assert resp.status_code == 200

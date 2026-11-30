@@ -1,4 +1,7 @@
+"""Identity models: user accounts, candidate and HR profiles, and companies."""
+
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -7,14 +10,23 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from app.extensions import db
 from app.models.mixins import TimestampMixin, uuid_primary_key
 
+if TYPE_CHECKING:
+    from app.models.audit import Notification
+    from app.models.offers import Offer
+
 USER_ROLES = ("candidate", "hr", "company_admin", "administrator")
 USER_STATUSES = ("active", "pending", "suspended")
 COMPANY_STATUSES = ("pending", "approved", "rejected", "suspended")
 HR_STATUSES = ("pending", "active", "revoked")
 HR_MEMBER_ROLES = ("hr", "company_admin")
 
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 128
+
 
 class User(TimestampMixin, db.Model):
+    """Login account holding the credential hash, platform role and account status."""
+
     __tablename__ = "users"
     __table_args__ = (
         CheckConstraint(
@@ -57,15 +69,22 @@ class User(TimestampMixin, db.Model):
     )
 
     def set_password(self, password: str) -> None:
-        if not isinstance(password, str) or not 12 <= len(password) <= 128:
+        """Hash and store ``password``; raise ``ValueError`` if its length is out of bounds."""
+        if (
+            not isinstance(password, str)
+            or not PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH
+        ):
             raise ValueError("Password must be 12 to 128 characters.")
         self.password_hash = generate_password_hash(password)
 
     def check_password(self, password: str) -> bool:
+        """Return whether ``password`` matches the stored hash."""
         return check_password_hash(self.password_hash, password)
 
 
 class CandidateProfile(TimestampMixin, db.Model):
+    """Personal details for a user with the candidate role (one per user)."""
+
     __tablename__ = "candidate_profiles"
 
     id: Mapped[uuid.UUID] = uuid_primary_key()
@@ -81,6 +100,8 @@ class CandidateProfile(TimestampMixin, db.Model):
 
 
 class Company(TimestampMixin, db.Model):
+    """Employer organisation; its email domain is unique among non-rejected companies."""
+
     __tablename__ = "companies"
     __table_args__ = (
         CheckConstraint(
@@ -114,6 +135,8 @@ class Company(TimestampMixin, db.Model):
 
 
 class HRProfile(TimestampMixin, db.Model):
+    """Membership linking an HR or company-admin user to exactly one company."""
+
     __tablename__ = "hr_profiles"
     __table_args__ = (
         CheckConstraint(

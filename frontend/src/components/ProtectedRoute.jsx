@@ -3,11 +3,14 @@ import { Loader2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { getRoleHomePath } from '../utils/roles';
 
+/**
+ * Full-screen placeholder shown while the stored session is being restored.
+ */
 function AuthSpinner() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-gray-50">
-      <div className="flex flex-col items-center gap-3">
-        <Loader2 className="h-8 w-8 animate-spin text-navy-700" />
+      <div role="status" className="flex flex-col items-center gap-3">
+        <Loader2 className="h-8 w-8 animate-spin text-navy-700" aria-hidden="true" />
         <p className="text-sm font-medium text-gray-500">Loading session…</p>
       </div>
     </div>
@@ -15,7 +18,13 @@ function AuthSpinner() {
 }
 
 /**
- * Protects authenticated routes and optionally restricts access by user role.
+ * Route guard for authenticated areas. Unauthenticated visitors are sent to
+ * the login page (remembering where they came from); users whose role is not
+ * allowed are sent to their own role home.
+ *
+ * @param {object} props
+ * @param {string[]} [props.allowedRoles] - Roles permitted to view the nested
+ *   routes; any authenticated user is allowed when omitted.
  */
 export function ProtectedRoute({ allowedRoles }) {
   const { isAuthenticated, user, loading } = useAuth();
@@ -35,8 +44,8 @@ export function ProtectedRoute({ allowedRoles }) {
 }
 
 /**
- * Restricts auth pages (login/register) to unauthenticated users.
- * Redirects authenticated users to their role dashboard.
+ * Route guard for auth pages (login/register): signed-in users are redirected
+ * to their role home instead of seeing the nested routes.
  */
 export function GuestRoute() {
   const { isAuthenticated, user, loading } = useAuth();
