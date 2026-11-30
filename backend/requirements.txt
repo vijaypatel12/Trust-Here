@@ -1,3 +1,4 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 Flask==3.1.2
 Flask-SQLAlchemy==3.1.1
 Flask-Migrate==4.1.0
@@ -15,6 +16,8 @@ pypdf==7.2.0
 pdf2image==1.17.1
 pytesseract==0.3.13
 opencv-python-headless==5.1.0.95
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
 easyocr==1.7.2
 numpy==2.5.5
 Pillow==13.0.0

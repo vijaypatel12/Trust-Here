@@ -11,7 +11,7 @@ services:
     plan: free
     rootDir: backend
     buildCommand: pip install -r requirements.txt
-    startCommand: flask --app "app:create_app()" db upgrade && flask --app "app:create_app()" seed-demo && gunicorn -w 2 -b 0.0.0.0:$PORT "app:create_app()"
+    startCommand: flask --app "app:create_app()" db upgrade && flask --app "app:create_app()" seed-demo && gunicorn -w 1 -b 0.0.0.0:$PORT "app:create_app()"
     healthCheckPath: /api/v1/health
     envVars:
       - key: APP_ENV
@@ -29,9 +29,9 @@ services:
       - key: JWT_COOKIE_SAMESITE
         value: None
       - key: CORS_ORIGINS
-        value: https://offertrust-web.onrender.com
+        value: https://offertrust-web.vercel.app
       - key: FRONTEND_URL
-        value: https://offertrust-web.onrender.com
+        value: https://offertrust-web.vercel.app
 
   - type: web
     name: offertrust-web
