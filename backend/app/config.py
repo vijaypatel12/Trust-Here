@@ -29,7 +29,7 @@ def _require(name: str) -> str:
 def _cors_origins() -> list[str]:
     """Parse and validate allowed CORS origins from ``CORS_ORIGINS``."""
     raw = os.getenv("CORS_ORIGINS", "http://localhost:5173")
-    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    origins = [item.strip().strip("\"'").rstrip("/") for item in raw.split(",") if item.strip()]
     if not origins:
         raise RuntimeError("CORS_ORIGINS must list at least one origin.")
     if "*" in origins:

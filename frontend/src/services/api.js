@@ -7,7 +7,22 @@
  */
 
 const DEFAULT_API_BASE_URL = '/api/v1';
-const BASE = import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE_URL;
+
+/**
+ * Normalize an API base URL so both bare origins and `/api/v1` URLs work.
+ * @param {string|undefined} raw - Raw `VITE_API_BASE_URL` value.
+ * @returns {string} Normalized API base path without a trailing slash.
+ */
+function normalizeBaseUrl(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  if (!trimmed) return DEFAULT_API_BASE_URL;
+  if (/^https?:\/\//i.test(trimmed) && !trimmed.endsWith(DEFAULT_API_BASE_URL)) {
+    return `${trimmed}${DEFAULT_API_BASE_URL}`;
+  }
+  return trimmed;
+}
+
+const BASE = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 const TOKEN_KEY = 'offertrust_token';
 const AUTH_SCHEME_BEARER = 'Bearer';
