@@ -1,9 +1,3 @@
-databases:
-  - name: offertrust-db
-    databaseName: offertrust
-    user: offertrust
-    plan: free
-
 services:
   - type: web
     name: offertrust-api
@@ -18,10 +12,9 @@ services:
         value: production
       - key: PYTHON_VERSION
         value: 3.12.8
+      # Paste the Internal Database URL of your existing Render PostgreSQL.
       - key: DATABASE_URL
-        fromDatabase:
-          name: offertrust-db
-          property: connectionString
+        sync: false
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: JWT_ACCESS_TOKEN_MINUTES
